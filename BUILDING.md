@@ -112,6 +112,44 @@ entry matches a library name that actually exists on your target, and
 that the max `GLIBC_*` required doesn't exceed what you confirmed on the
 target root filesystem above.
 
+## Building an executable that links a firmware `.so` (the VPU decoder bench)
+
+Not every artifact here is an `LD_PRELOAD` shared object. The
+`carplay-cluster-video` decoder is a plain C library plus a small
+executable bench harness, linked directly against the head unit's own
+hardware video decoder (`libvpu.so.4`). The same "use the target's real
+`.so`" rule applies — make the unversioned symlink the linker's `-l` flag
+expects, then build:
+
+```sh
+# Stage the target library with a linker-friendly name:
+mkdir -p arm_libs
+ln -sf /path/to/rootfs/usr/lib/libvpu.so.4 arm_libs/libvpu.so
+
+# Compile the decoder + bench harness for the target:
+zig cc -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 \
+  -std=c11 -O2 -Wall -Wextra \
+  -Ithird_party/imx-vpu \
+  features/carplay-cluster-video/src/decoder/vpu_decoder.c \
+  features/carplay-cluster-video/src/decoder/main.c \
+  -Larm_libs -lvpu \
+  -o vpu_decode_test
+```
+
+The VPU API declarations come from the vendored upstream headers in
+`third_party/imx-vpu/` (the i.MX VPU library's public API, LGPL — see that
+directory's README), not from the host. That directory holds only headers;
+the implementation is the head unit's own `libvpu.so.4`, resolved at link
+time through the symlink above and at run time on the device.
+
+A clean build here requires every `vpu_*` / `IO*` symbol the decoder uses
+to resolve against the staged `libvpu.so.4` — a successful link is the
+confirmation that the API names in the vendored headers match the ones the
+device's library actually exports. Verify the result with the same
+`NEEDED` / `Max GLIBC required` check shown above; for the decoder it
+should report only `libvpu.so.4` and `libc.so.6`, well within the target's
+glibc.
+
 ## What we have NOT verified yet
 
 - Running any built artifact on real NAC hardware. Everything in this
