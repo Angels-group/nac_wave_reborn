@@ -1,0 +1,24 @@
+.gitignore
+  h_4e27b069819779 1-14
+BUILDING.md
+  h_4e27b069819779 1-126
+README.md
+  h_4e27b069819779 1-99
+features/cluster-nav-mirror/README.md
+  h_4e27b069819779 1-99
+features/cluster-nav-mirror/docs/DESIGN_NOTES.md
+  h_4e27b069819779 1-101
+features/cluster-nav-mirror/src/cluster_nav_mirror.cpp
+  h_4e27b069819779 1-519
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "d40a24341ddd5ebadcd6706b45263f7e32f8ccf0",
+  "prompts": {},
+  "humans": {
+    "h_4e27b069819779": {
+      "author": "dzianis.voranau <dzianis.voranau@users.noreply.github.com>"
+    }
+  }
+}
