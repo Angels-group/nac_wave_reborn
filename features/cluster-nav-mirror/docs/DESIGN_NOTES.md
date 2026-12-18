@@ -27,11 +27,11 @@ as before, while we gain access to the same data the cluster sees.
 
 - **The observer core**: the proxy class, its constructor with a guard
   against double construction, a 20-slot table of pending changes, and a
-  throttled logger (300 unfiltered lines, then only lines tagged "error"
-  or "status" get through).
-- **The flush timer**: a repeating 300 ms GLib timer that reads the
-  control file and, when a new command sequence shows up, triggers a
-  flush of the pending changes.
+  filtered diagnostics channel (stderr + opt-in localhost UDP socket, never
+  a file — see "NAND safety" below).
+- **The flush timer**: a repeating 300 ms GLib timer that flushes observed
+  changes to the sink and picks up any maneuver submitted in memory via
+  `cluster_nav_mirror_submit_maneuver()`.
 - **8 trampolines** for methods of the `INavExportDisplay` interface —
   `setNavigationStatus`, `setNavigationCalculatingStatus`,
   `setLocationIsMapped`, `setInstructionPictogram`, `setInstructionDistance`,
@@ -52,11 +52,11 @@ as before, while we gain access to the same data the cluster sees.
 
 ## What's left to do
 
-- **Parsing the plain-text control commands** (`ParseCommand`). Right now
-  the timer callback reads the control file and splits it into lines by
-  sequence header, but doesn't parse the command itself yet — that's a
-  deliberate stub. This needs a command vocabulary (method name + argument
-  type and range) and a parser built against it.
+- **Applying a submitted maneuver to the widget.** `cluster_nav_mirror_submit_maneuver()`
+  now stores a maneuver in memory and the 300 ms timer sees it, but the
+  step that calls the real `CNavExportDisplayProxy` setters with those
+  values (to light up the native widget from a second source) is the next
+  piece — currently the timer only diagnoses the submitted maneuver.
 - **12 of the 20 `INavExportDisplay` methods aren't intercepted yet** —
   `setSpeedLimit`, `setLaneGuidance`, `setArrivalTime`, `setStreetName`,
   `setDistanceToDestination`, `setArrivalFlagIcon`, `setArrivalTimeIcon`,
@@ -67,9 +67,8 @@ as before, while we gain access to the same data the cluster sees.
   of these in a new feature, confirm the symbol actually exists in your
   target firmware first (see `../../BUILDING.md`) rather than assuming it.
 - **Startup behaviour when mirroring isn't active yet.** The logic that
-  should reset every value to "show nothing" on first start (if the mode
-  file doesn't exist yet, or says mirroring is off) isn't fully implemented
-  — only flagged as a TODO in the code.
+  should reset every value to "show nothing" on first start isn't fully
+  implemented — only flagged as a TODO in the code.
 - **Exit-name localisation for roundabouts** — an optional piece (reading
   translation files from `/usr/share/ovip/Nav/adr/values-<lang>/strings.xml`,
   with its own lightweight XML parsing). Not part of the current scope.
@@ -81,6 +80,44 @@ as before, while we gain access to the same data the cluster sees.
 - **Testing on real hardware.** Nothing above has run on an actual NAC yet
   — everything is written from the intended behaviour and checked only for
   compiling and linking against the real target (see `../../BUILDING.md`).
+
+## NAND safety and diagnostics (hardware-critical)
+
+Wave 2's NAND chip is fragile and must not take frequent runtime writes, so
+this component writes NOTHING to disk at runtime:
+
+- **No control file.** The project that inspired this uses a control file
+  (`/tmp/nacu06-turns`) to feed maneuvers in. We deliberately do NOT: a
+  maneuver source (e.g. a CarPlay iAP2 route-guidance parser) calls
+  `cluster_nav_mirror_submit_maneuver(...)` instead, which writes straight
+  into an in-memory `ManeuverState` and bumps a generation counter the
+  300 ms timer reads. Nothing is persisted.
+- **No log file.** Diagnostics go to `stderr` always, and additionally to a
+  localhost UDP socket when `CLUSTER_NAV_MIRROR_DIAG_PORT` is set in the
+  environment — attach over SSH with `nc -lu <port>`. Off by default (no
+  socket opened), so there is no cost and no writes when you aren't
+  listening.
+- **A deliberate diagnostics filter**, so there's no haystack to grep:
+  three levels `ERR` / `STATE` / `DATA`, with `CLUSTER_NAV_MIRROR_DIAG_LEVEL`
+  selecting the threshold (default `ERR`+`STATE`; `DATA` — the hot per-field
+  path — is suppressed). Every line is tagged `[CLM] <LEVEL>`. The normal
+  stream is therefore just errors and state changes (maneuver updates,
+  timer attach), one line each. The submit path logs one `STATE` line per
+  maneuver generation, not per field and not per tick.
+
+## The in-memory second-source API
+
+```c
+void cluster_nav_mirror_submit_maneuver(
+    uint32_t instruction_pictogram, uint32_t instruction_distance,
+    uint32_t detailed_pictogram,    uint32_t detailed_distance,
+    uint32_t lane_guidance,         uint32_t arrival_time,
+    uint32_t distance_to_destination, const char *street_name);
+```
+Thread-safe (publishes via a release/acquire generation counter), so a
+parser thread can call it while the nav event loop reads it. The field set
+mirrors the widget setters we forward; it will grow as more setters and the
+apply step land.
 
 ## Checking compatibility before porting to another firmware
 

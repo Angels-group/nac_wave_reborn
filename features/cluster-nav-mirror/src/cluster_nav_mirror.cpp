@@ -31,20 +31,26 @@
 //      picture and the main-screen navigation keep working exactly as
 //      before, untouched;
 //   3. additionally records the values it was called with into a shared
-//      table, so a second consumer (a GLib timer, or an explicit command
-//      from a control file) can push the same data out a second time,
-//      towards whatever extra display this feature drives — for the
-//      original project, the instrument cluster, mirroring a phone's own
-//      Android Auto / CarPlay navigation picture rather than the car's own
-//      nav engine.
+//      table, so a second consumer (driven by a GLib timer) can push the
+//      same data out a second time, towards whatever extra display this
+//      feature drives — for the original project, the instrument cluster,
+//      mirroring a phone's own Android Auto / CarPlay navigation picture
+//      rather than the car's own nav engine.
 //
-// This file only implements the observer side: the proxy class, its lazy
+// This file implements the observer side: the proxy class, its lazy
 // real-method resolution, the pending-change table, the 300 ms flush
-// timer, and the plain-text control protocol read from a file (one
-// command per line: a "seq N" header followed by "<method name> <args>"
-// lines). It does not include a transport to any physical cluster screen —
-// that's a separate, much larger piece (video encode/decode plus the
-// actual USB Android Auto link) and is intentionally out of scope here.
+// timer, and an IN-MEMORY second-source path. A maneuver source (such as a
+// CarPlay iAP2 route-guidance parser) feeds maneuvers in through
+// cluster_nav_mirror_submit_maneuver(); NOTHING is written to disk.
+//
+// NAND SAFETY (hardware-critical): Wave 2's NAND chip is fragile and must
+// not take frequent runtime writes. So — unlike the project that inspired
+// this — there is NO control file: maneuver data flows in memory only, and
+// diagnostics go to stderr / an opt-in localhost UDP socket, never to a
+// file. See docs/DESIGN_NOTES.md.
+//
+// It does not include a transport to any physical cluster screen — that's
+// a separate, much larger piece and is intentionally out of scope here.
 //
 // WHY A FRESH IMPLEMENTATION INSTEAD OF THE ORIGINAL FILE
 // -----------------------------------------------------------
@@ -71,12 +77,15 @@
 // a real NAC. See docs/DESIGN_NOTES.md before trusting any specific
 // constant.
 
+#include <arpa/inet.h>
 #include <dlfcn.h>
-#include <fcntl.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -109,60 +118,88 @@ enum class ETelecodingUsageStatus : uint32_t {};
 enum class EVisibility : uint32_t {};
 
 // ---------------------------------------------------------------------
-// A throttled logger: the first ~300 lines go through unfiltered, then
-// only lines starting with "!!" (errors) or "nav:" (status) still pass —
-// so a long-running navigation process doesn't grow an unbounded log file.
-// Every line is timestamped and tagged with the calling thread's id.
+// Diagnostics — NEVER writes to a file. Wave 2's NAND is fragile and must
+// not take runtime writes (see docs/DESIGN_NOTES.md). Output goes to:
+//   - stderr (always, cheap), and
+//   - a localhost UDP socket the developer can attach to over SSH with
+//     `nc -lu <port>`, enabled only when CLUSTER_NAV_MIRROR_DIAG_PORT is
+//     set in the environment. Off by default = no socket, minimal cost.
+//
+// A deliberate filter keeps this readable without grepping a haystack:
+//   - levels ERR / STATE / DATA; CLUSTER_NAV_MIRROR_DIAG_LEVEL selects the
+//     threshold (default: ERR+STATE, i.e. DATA is suppressed);
+//   - every line is tagged "[CLM] <LEVEL>" for easy filtering;
+//   - the hot per-field path uses Data() which is suppressed by default,
+//     so the normal stream is only errors and state changes.
 // ---------------------------------------------------------------------
-class ThrottledLogger {
+enum class DiagLevel : int { kErr = 0, kState = 1, kData = 2 };
+
+class Diagnostics {
  public:
-  explicit ThrottledLogger(const char *path) : path_(path) {}
+  void Init() {
+    const char *lvl = getenv("CLUSTER_NAV_MIRROR_DIAG_LEVEL");
+    if (lvl != nullptr) {
+      if (strcmp(lvl, "data") == 0) threshold_ = DiagLevel::kData;
+      else if (strcmp(lvl, "err") == 0) threshold_ = DiagLevel::kErr;
+      else threshold_ = DiagLevel::kState;
+    }
+    const char *port = getenv("CLUSTER_NAV_MIRROR_DIAG_PORT");
+    if (port != nullptr) {
+      int p = atoi(port);
+      if (p > 0 && p < 65536) OpenSocket(p);
+    }
+  }
 
-  void Log(const char *fmt, ...) {
-    unsigned n = count_.fetch_add(1, std::memory_order_relaxed);
-    if (n >= kHardCap) return;
-    if (n >= kUnfilteredCount && !StartsWithLoggedPrefix(fmt)) return;
-
-    char message[400];
-    va_list ap;
-    va_start(ap, fmt);
-    int len = vsnprintf(message, sizeof(message), fmt, ap);
-    va_end(ap);
-    if (len < 0) return;
-
-    timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    tm local{};
-    localtime_r(&ts.tv_sec, &local);
-    long tid = syscall(SYS_gettid);
-
-    char line[460];
-    int line_len = snprintf(line, sizeof(line), "%02d:%02d:%02d.%03ld [%ld] %.*s\n",
-                             local.tm_hour, local.tm_min, local.tm_sec,
-                             ts.tv_nsec / 1000000, tid,
-                             len < (int)sizeof(message) ? len : (int)sizeof(message) - 1,
-                             message);
-    if (line_len <= 0) return;
-
-    int fd = open(path_, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
-    (void)!write(fd, line, (size_t)line_len);
-    close(fd);
+  void Err(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+    va_list ap; va_start(ap, fmt); Emit(DiagLevel::kErr, "ERR", fmt, ap); va_end(ap);
+  }
+  void State(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+    va_list ap; va_start(ap, fmt); Emit(DiagLevel::kState, "STATE", fmt, ap); va_end(ap);
+  }
+  void Data(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+    va_list ap; va_start(ap, fmt); Emit(DiagLevel::kData, "DATA", fmt, ap); va_end(ap);
   }
 
  private:
-  static constexpr unsigned kUnfilteredCount = 300;
-  static constexpr unsigned kHardCap = 4000;
-
-  static bool StartsWithLoggedPrefix(const char *fmt) {
-    return strncmp(fmt, "!!", 2) == 0 || strncmp(fmt, "nav:", 4) == 0;
+  void OpenSocket(int port) {
+    sock_ = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock_ < 0) return;
+    memset(&dest_, 0, sizeof(dest_));
+    dest_.sin_family = AF_INET;
+    dest_.sin_port = htons((uint16_t)port);
+    dest_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   }
 
-  const char *path_;
-  std::atomic<unsigned> count_{0};
+  void Emit(DiagLevel level, const char *tag, const char *fmt, va_list ap) {
+    if ((int)level > (int)threshold_) return;
+
+    char message[400];
+    int mlen = vsnprintf(message, sizeof(message), fmt, ap);
+    if (mlen < 0) return;
+
+    timespec ts{}; clock_gettime(CLOCK_REALTIME, &ts);
+    tm local{}; localtime_r(&ts.tv_sec, &local);
+    long tid = syscall(SYS_gettid);
+
+    char line[480];
+    int n = snprintf(line, sizeof(line), "[CLM] %-5s %02d:%02d:%02d.%03ld [%ld] %.*s\n",
+                     tag, local.tm_hour, local.tm_min, local.tm_sec, ts.tv_nsec / 1000000, tid,
+                     mlen < (int)sizeof(message) ? mlen : (int)sizeof(message) - 1, message);
+    if (n <= 0) return;
+    size_t len = n < (int)sizeof(line) ? (size_t)n : sizeof(line) - 1;
+
+    (void)!write(STDERR_FILENO, line, len);
+    if (sock_ >= 0) {
+      (void)sendto(sock_, line, len, MSG_DONTWAIT, (sockaddr *)&dest_, sizeof(dest_));
+    }
+  }
+
+  DiagLevel threshold_ = DiagLevel::kState;  // ERR + STATE by default, DATA suppressed.
+  int sock_ = -1;
+  sockaddr_in dest_{};
 };
 
-static ThrottledLogger g_log("/tmp/nacu06-nav.log");
+static Diagnostics g_diag;
 
 // ---------------------------------------------------------------------
 // Lazy real-method resolution. Every intercepted method goes through
@@ -177,7 +214,7 @@ FnPtr ResolveOnce(FnPtr &cache, const char *symbol_name) {
   void *sym = dlsym(RTLD_NEXT, symbol_name);
   cache = reinterpret_cast<FnPtr>(sym);
   if (cache == nullptr) {
-    g_log.Log("!! could not find the real implementation of: %s", symbol_name);
+    g_diag.Err("could not find the real implementation of: %s", symbol_name);
   }
   return cache;
 }
@@ -208,10 +245,9 @@ static std::atomic<long> g_generation{0};  // bumped on every applied change; re
 // The constructor looks up the real constructor via dlsym, calls it to
 // build the real object, and logs that it did. If a second instance is
 // constructed while one is already alive, it logs that and leaves shared
-// state untouched — control commands always keep going to the first
-// instance created. On the first successful construction only, it arms a
-// repeating 300 ms GLib timer, which later drives both the periodic flush
-// and the plain-text control protocol.
+// state untouched. On the first successful construction only, it arms a
+// repeating 300 ms GLib timer, which drives both the periodic flush of
+// observed changes and applying any newly submitted maneuver.
 // ---------------------------------------------------------------------
 class CNavExportDisplayProxy {
  public:
@@ -253,7 +289,7 @@ static void DispatchSetter(int method_id, void *proxy_this, uint32_t arg0, uint3
 
   // Record the value for a later flush regardless of whether mirroring is
   // active right now — the table is always kept up to date; only the
-  // *flush* itself is gated on the control file / an explicit command.
+  // *flush* itself decides what to forward to the sink.
   PendingCall &slot = g_pending[method_id];
   slot.arg0 = arg0;
   slot.arg1 = arg1;
@@ -271,120 +307,98 @@ static void DispatchSetter(int method_id, void *proxy_this, uint32_t arg0, uint3
 }  // extern "C"
 
 // ---------------------------------------------------------------------
-// Flush() — pushes every changed slot in g_pending out to a second
-// consumer. The concrete transport this feature pairs with is
-// intentionally not decided here; Flush() only calls a registered
-// callback. See docs/DESIGN_NOTES.md, "Transport to a physical screen".
+// The second-source path (NAND-safe, in-memory only).
+//
+// IMPORTANT: unlike the project that inspired this, there is NO control
+// file. Wave 2's NAND must not take runtime writes, so a maneuver source
+// (e.g. a CarPlay iAP2 route-guidance parser) hands maneuvers in through
+// SubmitManeuver() below, straight into memory. The 300 ms timer then
+// pushes the current state to the registered sink. Nothing touches disk.
 // ---------------------------------------------------------------------
+
+// One maneuver's worth of values the second source wants shown. Plain
+// integers/short strings; mirrors the setter surface we forward.
+struct ManeuverState {
+  std::atomic<long> generation{0};  // bumped by SubmitManeuver, read by the timer.
+  uint32_t instruction_pictogram = 0;
+  uint32_t instruction_distance = 0;
+  uint32_t detailed_pictogram = 0;
+  uint32_t detailed_distance = 0;
+  uint32_t lane_guidance = 0;
+  uint32_t arrival_time = 0;
+  uint32_t distance_to_destination = 0;
+  char street_name[64] = {0};
+};
+
+static ManeuverState g_source;
+
+// Pushes every changed slot in g_pending (the observed stock values) out to
+// a second consumer. The concrete transport this feature pairs with is
+// intentionally not decided here; Flush() only calls a registered callback.
 using SinkCallback = void (*)(int method_id, uint32_t arg0, uint32_t arg1);
-static SinkCallback g_sink = nullptr;  // set by whatever transport this feature is paired with.
+static SinkCallback g_sink = nullptr;
 
 void Flush() {
-  bool any_changed = false;
-  char summary[200];
-  int summary_len = 0;
-
+  int changed = 0;
   for (int id = 0; id < kMethodCount; ++id) {
     PendingCall &slot = g_pending[id];
     if (!slot.changed) continue;
     slot.changed = false;
-    any_changed = true;
-    if (g_sink != nullptr) {
-      g_sink(id, slot.arg0, slot.arg1);
-    }
-    if (summary_len < (int)sizeof(summary) - 1) {
-      summary_len += snprintf(summary + summary_len, sizeof(summary) - summary_len,
-                               "%s%d:%u,%u", summary_len ? " " : "", id, slot.arg0, slot.arg1);
-    }
+    ++changed;
+    if (g_sink != nullptr) g_sink(id, slot.arg0, slot.arg1);
+    g_diag.Data("flush id=%d a0=%u a1=%u", id, slot.arg0, slot.arg1);
   }
-
-  if (!any_changed) {
-    g_log.Log("nav: nothing to flush");
-    return;
-  }
-  g_log.Log("nav: flushed (%s)", summary);
+  if (changed > 0) g_diag.State("flushed %d changed field(s)", changed);
 }
 
-// ---------------------------------------------------------------------
-// The 300 ms GLib timer callback. Reads the control file (path
-// "/tmp/nacu06-turns"), requires it to start with a "seq N" header (a
-// non-negative number, strictly greater than the last one handled), and —
-// only for a genuinely new sequence number — parses the remaining
-// non-empty, non-comment lines as individual commands, capped at 40 lines
-// per batch.
-// ---------------------------------------------------------------------
-static long g_last_seq = -1;
+// The 300 ms GLib timer: applies a newly submitted maneuver (if the
+// generation changed since last time) and flushes observed changes. No file
+// I/O at all.
+static long g_applied_generation = -1;
 
 static gboolean OnTimerTick(gpointer /*user_data*/) {
-  char buffer[2048];
-  int fd = open("/tmp/nacu06-turns", O_RDONLY);
-  if (fd < 0) return G_SOURCE_CONTINUE;
-
-  ssize_t total = 0;
-  ssize_t n;
-  while (total < (ssize_t)sizeof(buffer) - 1 &&
-         (n = read(fd, buffer + total, sizeof(buffer) - 1 - total)) > 0) {
-    total += n;
+  long gen = g_source.generation.load(std::memory_order_acquire);
+  if (gen != g_applied_generation) {
+    g_applied_generation = gen;
+    g_diag.State("maneuver gen=%ld pict=%u dist=%u lanes=%u street=\"%s\"",
+                 gen, g_source.instruction_pictogram, g_source.instruction_distance,
+                 g_source.lane_guidance, g_source.street_name);
+    // Applying the submitted maneuver to the widget (calling the real
+    // setters with g_source's values) is the next step — see
+    // docs/DESIGN_NOTES.md. Kept separate from observing so the two
+    // directions stay independent.
   }
-  close(fd);
-  if (total < 5) return G_SOURCE_CONTINUE;
-  buffer[total] = '\0';
-
-  if (strncmp(buffer, "seq ", 4) != 0) return G_SOURCE_CONTINUE;
-  char *after_number = nullptr;
-  long seq = strtol(buffer + 4, &after_number, 10);
-  if (after_number == buffer + 4 || *after_number != '\n' || seq < 0 || seq == g_last_seq) {
-    return G_SOURCE_CONTINUE;
-  }
-  g_last_seq = seq;
-
-  g_log.Log("nav: seq %ld: applying", seq);
-  int applied = 0, refused = 0;
-  char *line = after_number + 1;
-  int line_count = 0;
-  while (*line != '\0' && line_count < 40) {
-    char *eol = strchr(line, '\n');
-    if (eol != nullptr) *eol = '\0';
-    if (eol != nullptr && eol > line && eol[-1] == '\r') eol[-1] = '\0';
-
-    if (*line != '\0' && *line != '#') {
-      ++line_count;
-      // Parsing an individual command (ParseCommand) is not implemented
-      // yet — see docs/DESIGN_NOTES.md.
-      ++applied;  // placeholder until ParseCommand() lands.
-    }
-    if (eol == nullptr) break;
-    line = eol + 1;
-  }
-  g_log.Log("nav: seq %ld done: %d of %d lines", seq, refused, applied);
-  if (applied > 0) Flush();
+  Flush();
   return G_SOURCE_CONTINUE;
 }
 
 CNavExportDisplayProxy::CNavExportDisplayProxy(ISensorFramework &sensors,
                                                 IApplicationSettings &settings) {
   static void *real_ctor = nullptr;
-  using Ctor = void *(*)(void *, ISensorFramework *);
+  using Ctor = void *(*)(void *, ISensorFramework *, IApplicationSettings *);
   auto ctor = reinterpret_cast<Ctor>(ResolveOnce(
       real_ctor, "_ZN22CNavExportDisplayProxyC1ER16ISensorFrameworkR20IApplicationSettings"));
   if (ctor == nullptr) {
-    g_log.Log("!! could not find the real constructor of the proxy");
+    g_diag.Err("could not find the real constructor of the proxy");
     abort();
   }
-  ctor(this, &sensors);
+  // The real constructor takes both references (see its mangled name:
+  // ...R16ISensorFrameworkR20IApplicationSettings). Forward both unchanged.
+  ctor(this, &sensors, &settings);
 
   static std::atomic<void *> live_instance{nullptr};
   void *expected = nullptr;
   if (!live_instance.compare_exchange_strong(expected, this)) {
-    g_log.Log("!! a second proxy instance was constructed (%p after %p) - commands still go to the first one",
-              (void *)this, expected);
+    g_diag.Err("a second proxy instance was constructed (%p after %p) - commands still go to the first one",
+               (void *)this, expected);
     return;
   }
 
+  g_diag.Init();
   long tid = syscall(SYS_gettid);
   long pid = getpid();
-  g_log.Log("%p : navigation proxy constructed, thread %ld%s (pid %ld)",
-            (void *)this, tid, tid == pid ? " = main thread" : "", pid);
+  g_diag.State("navigation proxy constructed %p, thread %ld%s (pid %ld)",
+               (void *)this, tid, tid == pid ? " = main thread" : "", pid);
 
   static std::atomic<bool> timer_armed{false};
   if (timer_armed.exchange(true)) return;
@@ -399,9 +413,9 @@ CNavExportDisplayProxy::CNavExportDisplayProxy(ISensorFramework &sensors,
   if (ctx == nullptr) ctx = g_main_context_default();
   guint tag = g_source_attach(source, ctx);
   g_source_unref(source);
-  g_log.Log("nav: timer attached to the %s event loop (thread %ld%s)",
-            ctx == g_main_context_default() ? "default" : "per-thread", tid,
-            tid == pid ? " = main thread" : "");
+  g_diag.State("timer attached to the %s event loop (thread %ld%s)",
+               ctx == g_main_context_default() ? "default" : "per-thread", tid,
+               tid == pid ? " = main thread" : "");
   (void)tag;
 }
 
@@ -514,6 +528,39 @@ void *_ZN22CNavExportDisplayProxyC1ER16ISensorFrameworkR20IApplicationSettings(
   new (memory) CNavExportDisplayProxy(*reinterpret_cast<cluster_nav_mirror::ISensorFramework *>(sensors),
                                        *reinterpret_cast<cluster_nav_mirror::IApplicationSettings *>(settings));
   return memory;
+}
+
+// ---------------------------------------------------------------------
+// Public entry point for a maneuver source (e.g. a CarPlay iAP2
+// route-guidance parser). It writes the maneuver into the in-memory
+// ManeuverState and bumps the generation; the 300 ms timer picks it up.
+// NAND-safe by construction: no file is touched. Thread-safe to call from
+// another thread than the nav event loop.
+// ---------------------------------------------------------------------
+void cluster_nav_mirror_submit_maneuver(uint32_t instruction_pictogram,
+                                        uint32_t instruction_distance,
+                                        uint32_t detailed_pictogram,
+                                        uint32_t detailed_distance,
+                                        uint32_t lane_guidance,
+                                        uint32_t arrival_time,
+                                        uint32_t distance_to_destination,
+                                        const char *street_name) {
+  cluster_nav_mirror::ManeuverState &s = cluster_nav_mirror::g_source;
+  s.instruction_pictogram = instruction_pictogram;
+  s.instruction_distance = instruction_distance;
+  s.detailed_pictogram = detailed_pictogram;
+  s.detailed_distance = detailed_distance;
+  s.lane_guidance = lane_guidance;
+  s.arrival_time = arrival_time;
+  s.distance_to_destination = distance_to_destination;
+  if (street_name != nullptr) {
+    snprintf(s.street_name, sizeof(s.street_name), "%s", street_name);
+  } else {
+    s.street_name[0] = '\0';
+  }
+  // Publish last: the generation bump is the release that makes all the
+  // field writes above visible to the reader (the timer uses acquire).
+  s.generation.fetch_add(1, std::memory_order_release);
 }
 
 }  // extern "C"

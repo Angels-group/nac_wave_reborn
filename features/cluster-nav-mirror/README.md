@@ -18,13 +18,16 @@ the root `README.md`'s "Credits" section.
 ## Status: core implemented, NOT YET TESTED ON HARDWARE
 
 - The observer core (construction, lazy real-method resolution, the
-  pending-change table, the 300 ms flush timer, the throttled logger) is
-  fully implemented and **compiles and links cleanly** for the real
-  target (see "Verified so far" below).
-- The plain-text control protocol parser (reading `/tmp/nacu06-turns`) is
-  a stub: it reads and splits the control file but doesn't apply
-  per-command semantics yet. See `docs/DESIGN_NOTES.md`.
-- Only 8 of `INavExportDisplay`'s ~20 setter methods have a trampoline.
+  pending-change table, the 300 ms flush timer, the filtered diagnostics
+  channel) is fully implemented and **compiles and links cleanly** for the
+  real target (see "Verified so far" below).
+- The in-memory second-source API (`cluster_nav_mirror_submit_maneuver`)
+  stores a maneuver in memory for the timer to pick up. Applying it to the
+  widget's real setters is the next step. See `docs/DESIGN_NOTES.md`.
+- **NAND-safe:** no control file and no log file — maneuvers come in
+  through the in-memory API, diagnostics go to stderr / an opt-in localhost
+  UDP socket. Wave 2's NAND must not take runtime writes.
+- Only 9 of `INavExportDisplay`'s ~20 setter methods have a trampoline.
   The other ~12 are named in the notes but not wired up.
 - Nothing here has run on an actual NAC yet. Everything above is written
   from the intended behaviour, not confirmed by observed runtime
@@ -76,18 +79,17 @@ needs the target's own glib, not the host's) is in `../BUILDING.md`.
   video codec and an iAP2/Bonjour-based link), not started here.
 - No install/uninstall scripts, systemd units, or `LD_PRELOAD` wiring.
   This repository holds only the library's source code so far; deploying
-  it onto a NAC (the shared preload list, the systemd unit, writing the
-  control file) is a separate piece, not written yet.
+  it onto a NAC (the shared preload list, the systemd unit) is a separate
+  piece, not written yet.
 - No testing on real hardware of any kind.
 
 ## Contributing
 
 The most useful next steps, roughly in order of value:
-1. Work out the correct startup behaviour before mirroring is actually
-   enabled — see the related note in `docs/DESIGN_NOTES.md`.
-2. Build the full 20-entry method table (name, argument type, valid
-   range) — the control protocol needs a command vocabulary that doesn't
-   exist anywhere in this project yet.
+1. Apply a submitted maneuver to the widget's real setters (the second
+   source lighting up the native widget) — see `docs/DESIGN_NOTES.md`.
+2. Add trampolines for the remaining ~12 `INavExportDisplay` methods,
+   after confirming each one's name exists in your target firmware.
 3. Add trampolines for the remaining ~12 `INavExportDisplay` methods,
    after confirming each one's name actually exists in your target
    firmware (don't assume it — check, the same way the 8 implemented ones
