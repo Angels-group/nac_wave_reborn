@@ -240,3 +240,89 @@ Step 3's first half is written: a self-contained H.264 decoder wrapper.
   `DecInitialInfo` with 16-byte alignment; unusual crop rectangles aren't
   specially handled beyond passing the decoded width/height to the
   callback.
+
+## The cluster output (`src/cluster_output/`) — implemented
+
+This is the half that gets a decoded frame onto the instrument cluster and
+gives CarPlay priority over the car's own navigation on that screen.
+
+### How the cluster is driven (the model this is built on)
+
+The instrument cluster is a separate display from the main centre screen,
+with its own single graphics surface owned by the head unit's own
+window-manager stack. Only that stack opens the cluster framebuffer. The
+car's navigation is one client of it and draws every frame with the normal
+GLES sequence — make the cluster context current, draw, `eglSwapBuffers`.
+
+Two facts make the chosen approach safe and possible:
+- The cluster surface must have exactly one writer at any instant, or the
+  sources interleave into a flickering mess (and a stray writer can reset
+  the panel's display mode). So we must never open the framebuffer or add a
+  second surface.
+- At the moment of `eglSwapBuffers` the cluster GL context is current (the
+  navigation has just finished drawing). So we can draw our own frame into
+  the same back-buffer right before the real swap.
+
+### What's implemented
+- **An `LD_PRELOAD` interposer of `eglSwapBuffers`** (`egl_hook.c`). When the
+  override is active and the swap targets the cluster, it draws the staged
+  CarPlay frame over the back-buffer, then calls the real `eglSwapBuffers`.
+  Otherwise it is a pure pass-through. `eglGetDisplay` / `eglInitialize` are
+  interposed only to learn which EGLDisplay is the cluster's.
+- **A GLES2 NV12→RGB draw** (`gles_nv12.c`): Y in a `GL_LUMINANCE` texture,
+  interleaved CbCr in a `GL_LUMINANCE_ALPHA` texture, BT.601 limited-range
+  conversion in the fragment shader, one full-viewport triangle strip. This
+  consumes exactly the decoder's NV12 output.
+- **A control API** (`cluster_overlay.h`): `cluster_overlay_set_active`
+  (on/off) and `cluster_overlay_submit_nv12` (thread-safe staging of the
+  latest frame).
+
+### Why interpose `eglSwapBuffers` rather than the app's own draw call
+`eglSwapBuffers` is a standard EGL entry point with a fixed C signature that
+does not change across firmware builds. Interposing it needs no knowledge of
+the navigation app's internal functions or object layout, which do change
+between builds. This keeps the component aligned with the project rule of not
+pinning to one exact firmware image. The trade-off is that the wrapper must
+decide, per swap, whether the swap is the cluster's — see the open point
+below.
+
+### What's verified
+- Compiles `-Wall -Wextra` clean, links against the firmware's own
+  `libEGL.so.1` / `libGLESv2.so.2`. Needs only `libGLESv2.so.2` + a
+  `GLIBC_2.4` libc. Exports the three interposed EGL names plus the control
+  API; the real EGL functions are reached via `dlsym(RTLD_NEXT, ...)`, so
+  there is no hard link-time dependency on `libEGL` (correct for an
+  interposer — libEGL is already loaded in the target process).
+
+### Deliberate choices
+- **Draw-over, not swap-replacement.** The wrapper draws on top of the
+  back-buffer and then lets the stock swap proceed, rather than suppressing
+  the stock swap and swapping on its own schedule. One buffer, one swap, one
+  writer — the simplest way to guarantee no interleaving.
+- **Override off by default.** With the override inactive the cluster is
+  byte-for-byte stock. The car's navigation keeps working unchanged; CarPlay
+  only takes over while a session is actively presenting to the cluster.
+- **The discriminator is isolated in one function.** All the "is this the
+  cluster swap?" policy lives in `cluster_is_target`, so it can be reduced
+  to the single correct rule once confirmed on a device, without touching
+  the rest.
+
+### Open points on the cluster output
+- **Telling the cluster swap from the main-screen swap.** Both happen in the
+  same process but on different EGLDisplays (the cluster uses the i.MX6
+  framebuffer EGLDisplay; the main screen uses a wayland EGLDisplay).
+  `cluster_is_target` currently supports: match a positively-identified
+  cluster EGLDisplay; or (env `CLUSTER_OUTPUT_DPY_IS_DEFAULT`) treat the
+  `eglGetDisplay(EGL_DEFAULT_DISPLAY)` handle as the cluster; or (env
+  `CLUSTER_OUTPUT_W`/`_H`) match by surface geometry. The single correct
+  discriminator has to be picked on real hardware.
+- **The `carplay_active` signal.** `cluster_overlay_set_active` must be
+  driven by the CarPlay side (an active cluster video stream). That wiring
+  belongs to the still-unbuilt CarPlay session part and is not here yet.
+- **Leaving the car's navigation running.** This component only discards the
+  navigation's *cluster frames* (by drawing over them) while CarPlay is
+  active; the navigation still runs and still renders. Stopping it from
+  running at all (to save memory/CPU) is a deliberately deferred,
+  higher-risk optimisation, not attempted here.
+- **Not run on hardware.** Everything above is written from the stock render
+  model, confirmed only for compiling and linking.

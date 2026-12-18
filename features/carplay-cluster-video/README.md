@@ -14,28 +14,31 @@ itself over CAN). This component handles the **rendered map image** the
 phone produces. Both land on the same physical screen; they are otherwise
 independent.
 
-## Status: DESIGN written; decoder tail implemented (not run on hardware)
+## Status: DESIGN written; decoder AND cluster output implemented (not run on hardware)
 
-The overall feature is still mostly a plan. One concrete piece is now
-implemented: the **video decoder** under `src/decoder/`, a wrapper around
-the head unit's own hardware decoder (`libvpu.so.4`) that turns an H.264
-Annex-B stream into NV12 frames, plus a small bench harness that decodes a
-`.h264` file to a `.nv12` file.
+The overall feature is still mostly a plan, but two concrete pieces are now
+implemented:
 
-- The decoder **compiles and links cleanly** for the real ARM target
-  against the firmware's own `libvpu.so.4`, using only `libvpu.so.4` and a
-  `GLIBC_2.4`-era libc (well within Wave 2's GLIBC 2.11.1). See
-  `../../BUILDING.md` for the exact command.
-- It has **not run on hardware**. The call sequence is written from the
-  public i.MX VPU API, not confirmed against a live VPU.
-- Everything else below (the CarPlay session, stream 111, the key, the
-  display path) is still design only — no code.
+- The **video decoder** under `src/decoder/` — wraps the head unit's own
+  hardware decoder (`libvpu.so.4`), H.264 Annex-B → NV12.
+- The **cluster output** under `src/cluster_output/` — an `LD_PRELOAD`
+  interposer of `eglSwapBuffers` that draws a CarPlay NV12 frame over the
+  instrument cluster's own surface, giving CarPlay priority over the car's
+  navigation on that screen while staying a single writer (no fighting over
+  the framebuffer). Converts NV12→RGB in a GLES2 shader.
 
-`docs/DESIGN_NOTES.md` has the detail and the honest unknowns. Read it
-before assuming any of this will work. The single biggest open question —
-whether a paired iPhone will accept a request for a second display at all —
-is answered "yes" only *by inference* from the original project working on
-NAC Wave 4; it has not been reproduced from source here.
+Both **compile and link cleanly** for the real ARM target against the
+firmware's own libraries, and have **not run on hardware**. See
+`../../BUILDING.md` for the exact commands.
+
+Still design only (no code): the CarPlay session, stream 111, the key, and
+the `carplay_active` signal that would turn the cluster override on.
+
+`docs/DESIGN_NOTES.md` has the detail and the honest unknowns — read it
+before assuming any of this will work. The two biggest open points now are
+whether a paired iPhone will accept a second display at all (inferred from
+the original project, not reproduced here) and, for the cluster output, the
+exact way to tell a cluster swap apart from a main-screen swap on device.
 
 ## The two map paths, and why they're separate
 

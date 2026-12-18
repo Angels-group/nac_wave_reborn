@@ -39,7 +39,7 @@ feature's own README states exactly how far it got.
 | Feature | What it does | Status |
 |---|---|---|
 | [`cluster-nav-mirror`](features/cluster-nav-mirror/) | Observes the navigation app's turn-by-turn updates (destined for the instrument cluster's native CAN display) and caches them for a second consumer, without touching the native display or the main screen | Core implemented from scratch, compiles & links for the real ARM target; control-protocol parsing and the actual second-screen transport aren't done yet; **never run on hardware** |
-| [`carplay-cluster-video`](features/carplay-cluster-video/) | Routes the iPhone's own CarPlay map picture onto the cluster as a second CarPlay video stream (the rendered-map half of the feature `cluster-nav-mirror` complements) | Design written; the video decoder (over the head unit's own `libvpu.so.4`) is implemented and compiles & links for the real ARM target; the CarPlay session side and the display side aren't built; **never run on hardware** |
+| [`carplay-cluster-video`](features/carplay-cluster-video/) | Routes the iPhone's own CarPlay map picture onto the cluster as a second CarPlay video stream (the rendered-map half of the feature `cluster-nav-mirror` complements) | Design written; two pieces built and compiling/linking for ARM — the video decoder (over `libvpu.so.4`) and the cluster output (an `eglSwapBuffers` interposer giving CarPlay priority on the cluster, NV12→RGB in GLES2); the CarPlay session side isn't built; **never run on hardware** |
 
 More features will be added over time — see `docs/` for the backlog and
 `CONTRIBUTING.md` for how to pick one up.

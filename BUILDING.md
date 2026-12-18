@@ -150,6 +150,38 @@ device's library actually exports. Verify the result with the same
 should report only `libvpu.so.4` and `libc.so.6`, well within the target's
 glibc.
 
+## Building an EGL/GLES interposer (the cluster output)
+
+The `carplay-cluster-video` cluster output is an `LD_PRELOAD` library that
+interposes `eglSwapBuffers` and draws with GLES2. It links against the head
+unit's own `libEGL.so.1` / `libGLESv2.so.2`, and uses the upstream Khronos
+API headers vendored in `third_party/khronos/` (MIT — see that directory's
+README).
+
+```sh
+# Stage the target EGL/GLES libraries with linker-friendly names:
+mkdir -p arm_libs
+ln -sf /path/to/rootfs/usr/lib/libEGL.so.1   arm_libs/libEGL.so
+ln -sf /path/to/rootfs/usr/lib/libGLESv2.so.2 arm_libs/libGLESv2.so
+
+# Build the interposer for the target:
+zig cc -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 \
+  -std=c11 -O2 -Wall -Wextra -fPIC -shared \
+  -Ithird_party/khronos \
+  -Ifeatures/carplay-cluster-video/src/cluster_output \
+  features/carplay-cluster-video/src/cluster_output/egl_hook.c \
+  features/carplay-cluster-video/src/cluster_output/gles_nv12.c \
+  -Larm_libs -lEGL -lGLESv2 -lpthread -ldl \
+  -o cluster_output.so
+```
+
+Note the `NEEDED`/`GLIBC` check for this one reports only `libGLESv2.so.2`,
+`libc.so.6` and `libdl.so.2` — NOT `libEGL.so.1`. That is correct: the EGL
+entry points are interposed and the real ones are reached via
+`dlsym(RTLD_NEXT, ...)`, so there is no hard link-time dependency on libEGL
+(which is already loaded in the target process). The GLES draw calls are
+direct, so `libGLESv2.so.2` does appear.
+
 ## What we have NOT verified yet
 
 - Running any built artifact on real NAC hardware. Everything in this
