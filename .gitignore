@@ -1,0 +1,14 @@
+# Build artifacts
+*.so
+*.o
+*.a
+build/
+out/
+
+# Local cross-compilation symlinks to target .so files pulled from a real
+# firmware rootfs (machine-specific paths, and the .so itself is firmware
+# vendor IP, never meant for this repo).
+arm_libs/
+
+.DS_Store
+__pycache__/

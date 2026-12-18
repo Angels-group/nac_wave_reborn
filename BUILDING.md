@@ -1,0 +1,126 @@
+# Building (cross-compiling for the NAC) — toolchain notes
+
+These notes are shared across every feature in `features/`. Most of this
+page is about getting the *target* right — the C/C++ code itself is the
+easy part once the toolchain is set up correctly.
+
+## The target
+
+The NAC runs ARM EABI5, a Cortex-A9-class CPU, with an old glibc.
+Confirmed so far:
+
+| NAC version | CPU | glibc version (`libc.so.6`) |
+|---|---|---|
+| Wave 2 (21.08.87.32) | Cortex-A9 | `GLIBC_2.11.1` (check with the command below on your own root filesystem — don't assume) |
+| Wave 4 (44.07.33.32) | Cortex-A9 | newer than Wave 2; not pinned down exactly yet |
+
+**Always check this on your own target firmware before building anything.**
+A binary built for a newer glibc than the target ships with won't fail at
+build time — it will fail to load on the NAC with an unresolved-symbol-
+version error, and you'll only find out when you try to run it.
+
+```sh
+# On a root filesystem extracted with the firmware toolkit:
+strings path/to/rootfs/lib/libc.so.6 | grep '^GLIBC_' | sort -V | tail -1
+```
+
+## Toolchain: zig cc / zig c++
+
+We use [Zig](https://ziglang.org/)'s bundled Clang/LLD as a cross
+compiler, mainly because it makes targeting an exact minimum glibc version
+trivial through the target triple's version suffix, with no sysroot
+assembly needed for the standard library itself:
+
+```sh
+brew install zig   # one-time, ~250 MB with its llvm/lld dependencies
+```
+
+```sh
+zig c++ -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared \
+  -O2 -s \
+  <include and lib flags, see below> \
+  -o output.so input.cpp
+```
+
+- `arm-linux-gnueabihf.2.11` — ARM, hard-float EABI, **max GLIBC_2.11**.
+  Adjust the version suffix to match what you found on your own target
+  root filesystem above. Getting it wrong in either direction either
+  breaks on-device loading (too new) or needlessly avoids APIs the target
+  actually has (too old).
+- `-mcpu=cortex_a9` — matches the NAC's own CPU.
+- `-fPIC -shared` — every feature here builds as a `.so` for
+  `LD_PRELOAD`.
+- `-O2 -s` — optimized and stripped; drop `-s` (and add `-g`) while
+  debugging a build locally.
+
+This is the only toolchain verified so far. A traditional
+`arm-linux-gnueabihf-gcc` cross toolchain (e.g. from `crosstool-ng` or a
+Linux distro package) should also work — Zig was just the simplest option
+to set up on macOS.
+
+## Linking against the NAC's own shared libraries (glib, Qt, ovip's own .so files)
+
+Any feature that calls into the NAC's own libraries at build time (not
+just resolving them lazily via `dlsym` at runtime) needs the *target*'s
+actual `.so` file for the linker to resolve symbol versions against — the
+host machine's own build of that library (for example, Homebrew's `glib`
+on macOS) has the wrong architecture and ABI, and will either silently
+produce a binary with the wrong library version requirements, or pick up
+symbols that don't even exist on the target.
+
+Get the real library from an extracted root filesystem (see the firmware
+toolkit in a sibling workspace, or your own), then make a linker-friendly
+symlink, since on-device `.so` files are usually named with a full version
+suffix (`libfoo.so.0.1.2`) rather than the plain `libfoo.so` the linker's
+`-lfoo` flag looks for:
+
+```sh
+mkdir -p arm_libs
+ln -sf /path/to/rootfs/usr/lib/libglib-2.0.so.0.3000.3 arm_libs/libglib-2.0.so
+```
+
+```sh
+zig c++ -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+  -I/opt/homebrew/opt/glib/include/glib-2.0 \
+  -I/opt/homebrew/opt/glib/lib/glib-2.0/include \
+  -Larm_libs -lglib-2.0 \
+  -o cluster_nav_mirror.so features/cluster-nav-mirror/src/cluster_nav_mirror.cpp
+```
+
+The `-I` paths above are the host's own glib headers (installed via
+`brew install glib`) — using host headers together with a target `.so`
+works because glib's public API has stayed stable across the versions
+involved here; it's a practical shortcut, not a guarantee, and should be
+revisited if a function's signature ever seems not to match at runtime.
+
+Check what you actually built before trusting it:
+
+```sh
+python3 -c "
+from elftools.elf.elffile import ELFFile
+with open('cluster_nav_mirror.so', 'rb') as f:
+    elf = ELFFile(f)
+    dynamic = elf.get_section_by_name('.dynamic')
+    print('NEEDED:', [t.needed for t in dynamic.iter_tags() if t.entry.d_tag == 'DT_NEEDED'])
+    verneed = elf.get_section_by_name('.gnu.version_r')
+    vers = {aux.name for need in verneed.iter_versions() for aux in need[1] if 'GLIBC' in aux.name} if verneed else set()
+    print('Max GLIBC required:', sorted(vers))
+"
+```
+(Needs `pyelftools`: `pip install pyelftools`.) Confirm every `NEEDED`
+entry matches a library name that actually exists on your target, and
+that the max `GLIBC_*` required doesn't exceed what you confirmed on the
+target root filesystem above.
+
+## What we have NOT verified yet
+
+- Running any built artifact on real NAC hardware. Everything in this
+  repository so far "compiles, links, and exports the right method
+  names" — necessary, nowhere near sufficient.
+- A reliable way to match the NAC's C++ ABI (RTTI layout, exception
+  handling tables) for classes whose layout we don't control. So far we
+  sidestep this everywhere by never touching a field of a proprietary
+  object directly — every intercepted method either forwards its
+  arguments opaquely or operates only on our own data structures. If a
+  future feature needs to read a field out of a proprietary C++ object
+  instead of just forwarding calls, this will need revisiting.

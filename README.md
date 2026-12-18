@@ -1,0 +1,99 @@
+# NAC Wave Reborn
+
+Open, buildable-from-source implementations of ideas from the
+[NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained) project for
+PSA/Continental NAC infotainment head units — written from scratch, based
+on the intended behaviour, rather than shipped as prebuilt binaries tied
+to one exact firmware build.
+
+## Why this project exists
+
+NAC UNCHAINED is excellent work, but every feature ships as a prebuilt,
+stripped ARM `.so`. Several of them hard-check an MD5 of the exact stock
+library they patch into and refuse to run on anything else — a sensible
+safeguard for a binary nobody else can rebuild, but it also pins the
+project to one firmware build, NAC Wave 4 version 44.07.33.32.
+
+We compared the method names several of these components depend on across
+NAC Wave 2 (21.08.87.32) and NAC Wave 4 (44.07.33.32) firmware and found
+several of them identical in name and signature across both, even though
+the underlying libraries differ. That means porting across firmware
+versions is architecturally realistic — but only if the code doing the
+patching is something a maintainer can rebuild and check against their own
+target firmware's symbols, instead of trusting one binary through an MD5
+check against a single build.
+
+So: this repository reimplements each feature from scratch, with design
+notes explaining what's done and why (see each feature's
+`docs/DESIGN_NOTES.md`), so contributors can extend, re-verify, and
+cross-build it against whatever firmware they actually have.
+
+## Status: early, mostly untested on hardware
+
+Every feature here is written from scratch, based on the intended
+behaviour — not a copy of anyone else's binary code. Treat every specific
+constant, path, or data layout as a hypothesis until it's been confirmed
+against your own target firmware and, ideally, run on real hardware. Each
+feature's own README states exactly how far it got.
+
+| Feature | What it does | Status |
+|---|---|---|
+| [`cluster-nav-mirror`](features/cluster-nav-mirror/) | Observes the navigation app's turn-by-turn updates (destined for the instrument cluster's native CAN display) and caches them for a second consumer, without touching the native display or the main screen | Core implemented from scratch, compiles & links for the real ARM target; control-protocol parsing and the actual second-screen transport aren't done yet; **never run on hardware** |
+
+More features will be added over time — see `docs/` for the backlog and
+`CONTRIBUTING.md` for how to pick one up.
+
+## How this differs from just copying the original project
+
+- **Source, not binaries.** Every `.so` here is built from a `.cpp` file
+  in this repository. Nothing is extracted or repackaged from NAC
+  UNCHAINED's releases.
+- **Named after what it does, not after the original project's internal
+  code names.** Expect every feature here to get a plain-English name and
+  a README that explains the behaviour before the implementation.
+- **Design notes instead of a changelog.** Each feature's
+  `docs/DESIGN_NOTES.md` explains what's implemented, what's deliberately
+  different from the project that inspired it, and what's still open —
+  start there if you're extending a feature.
+- **No MD5-pinning to one firmware build.** Instead, `BUILDING.md`
+  documents how to confirm the method names you depend on exist in your
+  own target firmware before trusting a port — a check, not a binary
+  hash.
+
+## Getting started
+
+- Read `BUILDING.md` for the cross-compilation toolchain (Zig targeting
+  `arm-linux-gnueabihf.<glibc-version>`, `-mcpu=cortex_a9`) and how to
+  link against a real target `.so` pulled from an extracted firmware root
+  filesystem.
+- Pick a feature under `features/`, read its README and
+  `docs/DESIGN_NOTES.md`.
+- See `CONTRIBUTING.md` before opening a PR.
+
+## Relationship to NAC UNCHAINED
+
+This project is not affiliated with NAC UNCHAINED or its author. It
+exists because the original is noncommercial-licensed and binary-only;
+this one aims to be source-available, so firmware versions and forks the
+original author never tested — or chooses not to support — have a path
+forward that doesn't depend on trusting an unauditable binary.
+
+## Credits
+
+- [NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained) — the idea
+  behind every feature in this repository. None of this would exist
+  without that project showing what's possible on this platform first.
+- [open-my-nac](https://github.com/ludwig-v/open-my-nac) — the project
+  that makes any of this installable in the first place: it turns a cheap
+  ESP32-S3 into a USB gadget that roots the NAC and gives you SSH access,
+  with no soldering and no prior command-line experience needed. Every
+  feature here assumes a rooted NAC as a starting point; this is how you
+  get one.
+
+## Licence
+
+TBD — needs to be picked before the first external contribution lands.
+Given the goal (letting anyone rebuild, verify, and fork against their own
+firmware), a permissive licence (MIT/Apache-2.0) fits better than NAC
+UNCHAINED's own noncommercial one, but that's a deliberate decision still
+to be made, not a default.
