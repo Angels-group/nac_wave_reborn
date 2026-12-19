@@ -36,13 +36,19 @@ brew install zig   # one-time, ~250 MB with its llvm/lld dependencies
 ```
 
 ```sh
-zig c++ -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared \
+zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared \
   -O2 -s \
   <include and lib flags, see below> \
   -o output.so input.cpp
 ```
 
-- `arm-linux-gnueabihf.2.11` — ARM, hard-float EABI, **max GLIBC_2.11**.
+- `arm-linux-gnueabi.2.11` — ARM, the target firmware's own float ABI, max
+  **GLIBC_2.11**. The suffix is the glibc version; `gnueabi` (not
+  `gnueabihf`) is the float ABI. Wave 2 is soft-float/base ABI
+  (`/lib/ld-linux.so.3`, `libc-2.11.1.so`); Wave 4 is hard-float
+  (`/lib/ld-linux-armhf.so.3`, `libc-2.18.so`). A build for the wrong float
+  ABI still links against the target's own libraries — the linker checks
+  symbol versions, not the float ABI — so check it (below).
   Adjust the version suffix to match what you found on your own target
   root filesystem above. Getting it wrong in either direction either
   breaks on-device loading (too new) or needlessly avoids APIs the target
@@ -54,7 +60,7 @@ zig c++ -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -share
   debugging a build locally.
 
 This is the only toolchain verified so far. A traditional
-`arm-linux-gnueabihf-gcc` cross toolchain (e.g. from `crosstool-ng` or a
+`arm-linux-gnueabi-gcc` cross toolchain (e.g. from `crosstool-ng` or a
 Linux distro package) should also work — Zig was just the simplest option
 to set up on macOS.
 
@@ -80,7 +86,7 @@ ln -sf /path/to/rootfs/usr/lib/libglib-2.0.so.0.3000.3 arm_libs/libglib-2.0.so
 ```
 
 ```sh
-zig c++ -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
   -I/opt/homebrew/opt/glib/include/glib-2.0 \
   -I/opt/homebrew/opt/glib/lib/glib-2.0/include \
   -Larm_libs -lglib-2.0 \
@@ -112,6 +118,31 @@ entry matches a library name that actually exists on your target, and
 that the max `GLIBC_*` required doesn't exceed what you confirmed on the
 target root filesystem above.
 
+Check the **float ABI** too — a build for the wrong one links cleanly against
+the target's own `.so` files:
+
+```sh
+python3 -c "
+from elftools.elf.elffile import ELFFile
+import glob, os
+def abi(p):
+    e = ELFFile(open(p, 'rb'))
+    if e.header['e_machine'] != 'EM_ARM': return None
+    f = e.header['e_flags']
+    return 'HARD' if f & 0x400 else ('SOFT' if f & 0x200 else 'base(soft)')
+print('ours:   ', abi('output.so'))
+for p in sorted(glob.glob('/path/to/rootfs/usr/bin/*'))[:20] + sorted(glob.glob('/path/to/rootfs/usr/lib/*.so*')):
+    a = abi(p)
+    if a: print('target: ', a, os.path.basename(p))
+" | sort -u | head
+```
+
+Every Wave 2 binary reports `base(soft)`; an artifact of ours that reports
+`HARD` is built for the wrong ABI and must be rebuilt with the `gnueabi`
+target. Two other tells on the target itself: `/lib/ld-linux.so.3` (soft,
+Wave 2) versus `/lib/ld-linux-armhf.so.3` (hard, Wave 4), and a
+`Tag_ABI_VFP_args` entry in the stock binaries' `.ARM.attributes`.
+
 ## Building an executable that links a firmware `.so` (the VPU decoder bench)
 
 Not every artifact here is an `LD_PRELOAD` shared object. The
@@ -127,7 +158,7 @@ mkdir -p arm_libs
 ln -sf /path/to/rootfs/usr/lib/libvpu.so.4 arm_libs/libvpu.so
 
 # Compile the decoder + bench harness for the target:
-zig cc -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 \
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 \
   -std=c11 -O2 -Wall -Wextra \
   -Ithird_party/imx-vpu \
   features/carplay-cluster-video/src/decoder/vpu_decoder.c \
@@ -165,7 +196,7 @@ ln -sf /path/to/rootfs/usr/lib/libEGL.so.1   arm_libs/libEGL.so
 ln -sf /path/to/rootfs/usr/lib/libGLESv2.so.2 arm_libs/libGLESv2.so
 
 # Build the interposer for the target:
-zig cc -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 \
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 \
   -std=c11 -O2 -Wall -Wextra -fPIC -shared \
   -Ithird_party/khronos \
   -Ifeatures/carplay-cluster-video/src/cluster_output \
@@ -181,6 +212,39 @@ entry points are interposed and the real ones are reached via
 `dlsym(RTLD_NEXT, ...)`, so there is no hard link-time dependency on libEGL
 (which is already loaded in the target process). The GLES draw calls are
 direct, so `libGLESv2.so.2` does appear.
+
+## Building `carplay-music-info`
+
+One shared object from two sources. It links the head unit's own glib and gio
+for the D-Bus call; the signal-building half needs neither:
+
+```sh
+mkdir -p arm_libs
+ln -sf /path/to/rootfs/usr/lib/libglib-2.0.so.0.3000.3 arm_libs/libglib-2.0.so
+ln -sf /path/to/rootfs/usr/lib/libgio-2.0.so.0.3000.3  arm_libs/libgio-2.0.so
+
+zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+  -I/opt/homebrew/opt/glib/include/glib-2.0 \
+  -I/opt/homebrew/opt/glib/lib/glib-2.0/include \
+  features/carplay-music-info/src/cluster_media_export.cpp \
+  features/carplay-music-info/src/export_service_client.cpp \
+  -Larm_libs -lglib-2.0 -lgio-2.0 \
+  -o carplay_music_info.so
+```
+
+The `NEEDED`/`GLIBC` check above should report `libglib-2.0.so.0`,
+`libgio-2.0.so.0` and `libc.so.6`, with `GLIBC_2.4` as the ceiling. The `-I`
+paths are the host's glib headers, for the same reason as in the section
+above.
+
+The half that needs no D-Bus is host-testable:
+
+```sh
+c++ -std=c++17 -Wall -Wextra -O2 \
+  features/carplay-music-info/src/cluster_media_export.cpp \
+  features/carplay-music-info/tests/cluster_media_export_test.cpp \
+  -o /tmp/cmi_media && /tmp/cmi_media
+```
 
 ## What we have NOT verified yet
 

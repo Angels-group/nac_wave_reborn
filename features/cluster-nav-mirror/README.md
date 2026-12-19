@@ -76,7 +76,7 @@ MD5.
 # pulled from an actual NAC Wave 2 root filesystem, requires no newer than
 # GLIBC_2.4 (NAC Wave 2 ships GLIBC 2.11.1), and exports exactly the
 # method names the navigation process's dynamic linker needs to find.
-zig c++ -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
   -I<path-to-glib-headers> \
   -L<dir-with-the-libglib-2.0.so-symlink> -lglib-2.0 \
   -o cluster_nav_mirror.so src/cluster_nav_mirror.cpp src/iap2_route_guidance.cpp

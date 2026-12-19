@@ -40,6 +40,7 @@ feature's own README states exactly how far it got.
 |---|---|---|
 | [`cluster-nav-mirror`](features/cluster-nav-mirror/) | Observes the navigation app's turn-by-turn updates (destined for the instrument cluster's native CAN display) and caches them for a second consumer, without touching the native display or the main screen; also decodes a phone's iAP2 Route Guidance messages | Observer covering the whole `INavExportDisplay` setter surface plus a strict, host-unit-tested iAP2 Route Guidance decoder (0x5201/0x5202/0x5204) with a phone-maneuver→widget-pictogram mapping and lane guidance; an opt-in, off-by-default apply path feeds the real widget setters; compiles & links for the real ARM target; the iAP2 transport hook and the actual second-screen transport aren't done yet; **never run on hardware** |
 | [`carplay-cluster-video`](features/carplay-cluster-video/) | Routes the iPhone's own CarPlay map picture onto the cluster as a second CarPlay video stream (the rendered-map half of the feature `cluster-nav-mirror` complements) | Design written; two pieces built and compiling/linking for ARM — the video decoder (over `libvpu.so.4`) and the cluster output (an `eglSwapBuffers` interposer giving CarPlay priority on the cluster, NV12→RGB in GLES2); the CarPlay session side isn't built; **never run on hardware** |
+| [`carplay-music-info`](features/carplay-music-info/) | The iPhone's CarPlay now-playing information — track title, album and artist — on the instrument cluster (standalone; unrelated to navigation) | **Built** (host-tested; compiles/links for ARM): the track text goes to the cluster's own media display through the head unit's export service (`SendSignals` over D-Bus, via GDBus). The cluster's media display on this firmware carries text only, so the feature sends no picture. Where to hook a track change is still a car-side choice; **never run on hardware** |
 
 More features will be added over time — see `docs/` for the backlog and
 `CONTRIBUTING.md` for how to pick one up.
@@ -64,7 +65,7 @@ More features will be added over time — see `docs/` for the backlog and
 ## Getting started
 
 - Read `BUILDING.md` for the cross-compilation toolchain (Zig targeting
-  `arm-linux-gnueabihf.<glibc-version>`, `-mcpu=cortex_a9`) and how to
+  `arm-linux-gnueabi.<glibc-version>`, `-mcpu=cortex_a9`) and how to
   link against a real target `.so` pulled from an extracted firmware root
   filesystem.
 - Pick a feature under `features/`, read its README and
