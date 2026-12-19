@@ -44,8 +44,8 @@ on these rather than reimplement them.
 3. **The video decoder.** `/usr/lib/libvpu.so.4` is the NXP i.MX6 hardware
    video decoder with a documented C API (`vpu_Init`, `vpu_DecOpen`,
    `vpu_DecGetInitialInfo`, `vpu_DecStartOneFrame`, etc.). It decodes the
-   H.264/HEVC NAL units a CarPlay screen stream carries. We do **not**
-   reverse-engineer or rebuild a decoder.
+   H.264/HEVC NAL units a CarPlay screen stream carries. We call that
+   documented API rather than writing a decoder of our own.
 
 4. **The compositor / display.** `libWindowManagerLib.so` exposes a clean C
    API (`WM_ClientInit`, `WM_RegisterNewClient`, `WM_EGLCreateBGSurface`,

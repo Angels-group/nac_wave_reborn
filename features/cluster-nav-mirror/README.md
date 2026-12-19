@@ -7,7 +7,7 @@ second consumer — without touching the cluster's own picture or the
 main-screen navigation in any way.
 
 This is one building block towards recreating the idea behind
-NAC UNCHAINED's "AA Proxy Cluster Map" (mirroring a phone's own Android
+NAC UNCHAINED's cluster-map feature (mirroring a phone's own Android
 Auto / CarPlay map onto the instrument cluster), **as open source**,
 rather than a prebuilt binary tied to one exact firmware build.
 
@@ -22,13 +22,28 @@ the root `README.md`'s "Credits" section.
   channel) is fully implemented and **compiles and links cleanly** for the
   real target (see "Verified so far" below).
 - The in-memory second-source API (`cluster_nav_mirror_submit_maneuver`)
-  stores a maneuver in memory for the timer to pick up. Applying it to the
-  widget's real setters is the next step. See `docs/DESIGN_NOTES.md`.
+  stores a maneuver for the timer to pick up, and a second entry point
+  (`cluster_nav_mirror_submit_iap2`) takes whole iAP2 Route Guidance
+  control messages straight from a phone.
+- **The iAP2 Route Guidance decoder** (`src/iap2_route_guidance.{h,cpp}`)
+  is a strict, allocation-free parser for the phone's RouteGuidance
+  messages (0x5201 / 0x5202 / 0x5204) with host-side unit tests
+  (`tests/`). It also maps each phone maneuver type onto the cluster
+  widget's own pictogram.
+- **Applying a decoded maneuver to the widget is implemented, but OFF by
+  default.** Set `CLUSTER_NAV_MIRROR_APPLY=1` to let phone maneuvers drive
+  the native widget through the real display-proxy setters; without it a
+  plain `LD_PRELOAD` only observes and never changes what the cluster
+  shows. See `docs/DESIGN_NOTES.md`.
 - **NAND-safe:** no control file and no log file — maneuvers come in
   through the in-memory API, diagnostics go to stderr / an opt-in localhost
   UDP socket. Wave 2's NAND must not take runtime writes.
-- Only 9 of `INavExportDisplay`'s ~20 setter methods have a trampoline.
-  The other ~12 are named in the notes but not wired up.
+- **The whole `INavExportDisplay` setter surface is intercepted** — 34
+  methods, so nothing the navigation logic calls is silently missed.
+- **Lane guidance** is decoded and, behind its own switch
+  (`CLUSTER_NAV_MIRROR_APPLY_LANES=1`), applied to the cluster's lane strip
+  through `setLaneGuidance`; see `docs/DESIGN_NOTES.md` for the one
+  least-certain step (the U-turn rows) in its direction mapping.
 - Nothing here has run on an actual NAC yet. Everything above is written
   from the intended behaviour, not confirmed by observed runtime
   behaviour.
@@ -59,12 +74,21 @@ MD5.
 ```sh
 # Confirmed: compiles clean, links against the real ARM libglib-2.0.so
 # pulled from an actual NAC Wave 2 root filesystem, requires no newer than
-# GLIBC_2.10 (NAC Wave 2 ships GLIBC 2.11.1), and exports exactly the
+# GLIBC_2.4 (NAC Wave 2 ships GLIBC 2.11.1), and exports exactly the
 # method names the navigation process's dynamic linker needs to find.
 zig c++ -target arm-linux-gnueabihf.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
   -I<path-to-glib-headers> \
   -L<dir-with-the-libglib-2.0.so-symlink> -lglib-2.0 \
-  -o cluster_nav_mirror.so src/cluster_nav_mirror.cpp
+  -o cluster_nav_mirror.so src/cluster_nav_mirror.cpp src/iap2_route_guidance.cpp
+```
+
+The iAP2 decoder is plain C++ with no dependencies, so it is also built and
+exercised on the development machine by the host tests:
+
+```sh
+c++ -std=c++17 -Wall -Wextra -O2 \
+  src/iap2_route_guidance.cpp tests/iap2_route_guidance_test.cpp \
+  -o /tmp/iap2_rg_test && /tmp/iap2_rg_test
 ```
 The full, reproducible build command (including how to make the
 `libglib-2.0.so` symlink from a real NAC root filesystem, since the build
@@ -75,8 +99,15 @@ needs the target's own glib, not the host's) is in `../BUILDING.md`.
 - No transport to an actual second screen. `g_sink` in `Flush()` is a hook
   point for a future component (video encoding plus a USB/network link to
   a cluster display), not an implementation.
-- No CarPlay side — that's a separate, much larger pair of components (a
-  video codec and an iAP2/Bonjour-based link), not started here.
+- No CarPlay *transport* yet: the iAP2 Route Guidance message format is
+  decoded (see above), but the hook that taps those messages out of the
+  head unit's iAP2 stack, and the video side (a CarPlay stream plus a
+  hardware decoder), are separate larger pieces not started here.
+- Lane guidance's direction semantics are cross-checked against open
+  PSA/NAC CAN work except for the two U-turn rows, which that work also
+  records as its least-certain part (see `docs/DESIGN_NOTES.md`); lane
+  application therefore stays behind `CLUSTER_NAV_MIRROR_APPLY_LANES=1`
+  until confirmed on hardware.
 - No install/uninstall scripts, systemd units, or `LD_PRELOAD` wiring.
   This repository holds only the library's source code so far; deploying
   it onto a NAC (the shared preload list, the systemd unit) is a separate
@@ -86,15 +117,16 @@ needs the target's own glib, not the host's) is in `../BUILDING.md`.
 ## Contributing
 
 The most useful next steps, roughly in order of value:
-1. Apply a submitted maneuver to the widget's real setters (the second
-   source lighting up the native widget) — see `docs/DESIGN_NOTES.md`.
-2. Add trampolines for the remaining ~12 `INavExportDisplay` methods,
-   after confirming each one's name exists in your target firmware.
-3. Add trampolines for the remaining ~12 `INavExportDisplay` methods,
-   after confirming each one's name actually exists in your target
-   firmware (don't assume it — check, the same way the 8 implemented ones
-   were checked).
-4. Build and test on real NAC hardware; report back what broke.
+1. Wire the iAP2 Route Guidance source hook: find where the head unit's
+   iAP2 stack delivers 0x5201 / 0x5202 / 0x5204, and call
+   `cluster_nav_mirror_submit_iap2()` from there. The decoder itself is
+   already written and unit-tested.
+2. Confirm the lane-guidance direction mapping on real hardware (it rests
+   on one inferred step in the stock tables), then make lane application
+   part of the normal apply path.
+3. Build and test on real NAC hardware — first without
+   `CLUSTER_NAV_MIRROR_APPLY` (observation only), then with it set — and
+   report back what broke.
 
 Please scope one PR to one of the above, and keep `docs/DESIGN_NOTES.md`
 in sync with the code — explaining *why* a particular behaviour was chosen

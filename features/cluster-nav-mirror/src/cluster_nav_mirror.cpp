@@ -1,13 +1,12 @@
 // cluster-nav-mirror — an LD_PRELOAD observer for the NAC's navigation app.
 //
 // The idea and several architectural choices here are inspired by the
-// NAC UNCHAINED project ("AA Proxy Cluster Map", feature 06) — its author
-// was first to show this kind of mirroring is even possible on this
-// platform. This file is a separate, independent implementation of that
-// same idea, written from scratch: its own code structure, its own naming,
-// its own design decisions wherever the task allows more than one
-// reasonable approach. See docs/DESIGN_NOTES.md for what's done so far and
-// what's still open.
+// NAC UNCHAINED project — its author was first to show this kind of
+// mirroring is even possible on this platform. This file is a separate,
+// independent implementation of that same idea, written from scratch: its
+// own code structure, its own naming, its own design decisions wherever
+// the task allows more than one reasonable approach. See
+// docs/DESIGN_NOTES.md for what's done so far and what's still open.
 //
 // WHAT THIS DOES
 // ---------------
@@ -39,9 +38,16 @@
 //
 // This file implements the observer side: the proxy class, its lazy
 // real-method resolution, the pending-change table, the 300 ms flush
-// timer, and an IN-MEMORY second-source path. A maneuver source (such as a
-// CarPlay iAP2 route-guidance parser) feeds maneuvers in through
-// cluster_nav_mirror_submit_maneuver(); NOTHING is written to disk.
+// timer, and an IN-MEMORY second-source path. A maneuver source feeds
+// maneuvers in through cluster_nav_mirror_submit_maneuver() or, for a
+// CarPlay phone, whole iAP2 Route Guidance messages through
+// cluster_nav_mirror_submit_iap2() (decoded by iap2_route_guidance.*);
+// NOTHING is written to disk.
+//
+// The second source can also drive the cluster's own maneuver widget: when
+// CLUSTER_NAV_MIRROR_APPLY=1 is set in the environment, the timer applies
+// the decoded maneuver through the real display-proxy setters. Apply is OFF
+// by default, so a plain LD_PRELOAD only observes.
 //
 // NAND SAFETY (hardware-critical): Wave 2's NAND chip is fragile and must
 // not take frequent runtime writes. So — unlike the project that inspired
@@ -80,6 +86,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -94,6 +101,8 @@
 #include <new>
 
 #include <glib.h>
+
+#include "iap2_route_guidance.h"
 
 namespace cluster_nav_mirror {
 
@@ -221,13 +230,9 @@ FnPtr ResolveOnce(FnPtr &cache, const char *symbol_name) {
 
 // ---------------------------------------------------------------------
 // The pending-change table: one slot per intercepted method, filled in by
-// DispatchSetter() and drained by Flush().
-//
-// Sized for 20 slots — the full method count of the INavExportDisplay
-// interface — even though only a subset of those methods has an
-// intercepting trampoline implemented so far (see docs/DESIGN_NOTES.md,
-// "What's left to do"). Sizing it this way up front makes it easy to wire
-// up more trampolines later without changing the data structure again.
+// DispatchSetter() and drained by Flush(). The table covers the full
+// INavExportDisplay setter surface, so every method the navigation logic
+// calls is observed rather than silently missed.
 // ---------------------------------------------------------------------
 struct PendingCall {
   bool changed = false;
@@ -235,7 +240,11 @@ struct PendingCall {
   uint32_t arg1 = 0;
 };
 
-constexpr int kMethodCount = 20;  // the full setter surface of INavExportDisplay.
+// One slot per intercepted method. The ids are the small numbers passed to
+// DispatchSetter by the trampolines at the bottom of this file; they cover
+// the full INavExportDisplay setter surface (plus init/send/settingUpdated),
+// with room to spare.
+constexpr int kMethodCount = 40;
 static PendingCall g_pending[kMethodCount];
 static std::atomic<long> g_generation{0};  // bumped on every applied change; read by Flush().
 
@@ -253,11 +262,9 @@ class CNavExportDisplayProxy {
  public:
   CNavExportDisplayProxy(ISensorFramework &sensors, IApplicationSettings &settings);
 
-  // The setters of INavExportDisplay. Only the methods we confirmed exist
-  // under this exact name in the target library have a trampoline
-  // implemented below — the rest of the interface is intentionally not
-  // declared here yet, so the code doesn't pretend to support more than it
-  // does. See docs/DESIGN_NOTES.md for the full list and status of each.
+  // The setters of INavExportDisplay. The trampolines at the bottom of this
+  // file intercept the whole surface; this declaration lists the handful we
+  // reason about directly and is deliberately not the full interface.
   void setNavigationStatus(EStatus v);
   void setNavigationCalculatingStatus(EStatus v);
   void setLocationIsMapped(EMapStatus v);
@@ -351,22 +358,263 @@ void Flush() {
   if (changed > 0) g_diag.State("flushed %d changed field(s)", changed);
 }
 
-// The 300 ms GLib timer: applies a newly submitted maneuver (if the
-// generation changed since last time) and flushes observed changes. No file
+// ---------------------------------------------------------------------
+// Track 1b: iAP2 Route Guidance input, and the opt-in path that applies a
+// phone maneuver to the cluster's own maneuver widget.
+//
+// The decoder itself lives in iap2_route_guidance.*: a strict, in-memory
+// parser for the phone's RouteGuidance messages. A source hook in the head
+// unit's iAP2 transport hands finished control messages in through
+// cluster_nav_mirror_submit_iap2(); the timer below turns the decoder's
+// current state into a WidgetUpdate and — only when explicitly enabled —
+// pushes it to the real display-proxy setters.
+//
+// APPLY IS OFF BY DEFAULT. Setting CLUSTER_NAV_MIRROR_APPLY=1 in the
+// environment switches it on, so a plain LD_PRELOAD only OBSERVES and never
+// changes what the cluster shows. See docs/DESIGN_NOTES.md.
+// ---------------------------------------------------------------------
+
+static pthread_mutex_t g_iap2_mutex = PTHREAD_MUTEX_INITIALIZER;
+static RouteGuidanceModel g_iap2_model;
+static std::atomic<long> g_iap2_generation{0};
+static long g_applied_iap2_generation = -1;
+static std::atomic<void *> g_live_proxy{nullptr};
+static bool g_apply_enabled = false;
+static bool g_apply_lanes_enabled = false;
+
+// Reassembles control messages from a raw byte hook (see its header). Kept
+// behind its own mutex so a transport thread can feed bytes while the model
+// mutex is taken by a submit.
+static Iap2ControlAssembler g_iap2_assembler;
+static pthread_mutex_t g_iap2_assembler_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// One real function from the next library in the search order — i.e. the
+// stock implementation — looked up once.
+static void *ResolveNext(const char *name) { return dlsym(RTLD_NEXT, name); }
+
+// Qt5's QString is a single implicitly-shared data pointer. We never look
+// inside it: we build one with the target's own QString::fromUtf8, hand its
+// address straight to the stock setter, then release it.
+struct QStringOpaque {
+  void *d;
+};
+
+static bool SetStreetName(void *proxy, void *set_street_fn, const char *name) {
+  using FromUtf8Fn = void (*)(QStringOpaque *, const char *, int);
+  using DtorFn = void (*)(QStringOpaque *);
+  static FromUtf8Fn from_utf8 = nullptr;
+  static DtorFn dtor = nullptr;
+  static bool resolved = false;
+  if (!resolved) {
+    resolved = true;
+    from_utf8 = reinterpret_cast<FromUtf8Fn>(dlsym(RTLD_DEFAULT, "_ZN7QString8fromUtf8EPKci"));
+    dtor = reinterpret_cast<DtorFn>(dlsym(RTLD_DEFAULT, "_ZN7QStringD1Ev"));
+  }
+  if (set_street_fn == nullptr || from_utf8 == nullptr) return false;
+  QStringOpaque q{nullptr};
+  from_utf8(&q, name, (int)strlen(name));
+  reinterpret_cast<void (*)(void *, const QStringOpaque *)>(set_street_fn)(proxy, &q);
+  if (dtor != nullptr && q.d != nullptr) dtor(&q);
+  return true;
+}
+
+// QTime is a single 32-bit word counting milliseconds since local midnight;
+// the invalid value (the widget's "no estimate") is 0xFFFFFFFF. We compute
+// that word ourselves instead of calling into Qt, so the only assumption is
+// the documented layout of the arrival-time value.
+static bool ComputeArrivalTime(const Iap2WidgetUpdate &u, uint32_t *out) {
+  if (u.has_eta) {
+    // The phone's ETA is UTC seconds; the destination's offset in minutes
+    // turns it into the local wall clock the cluster shows.
+    long long secs = (long long)u.eta_unix_seconds;
+    if (u.has_tz_offset) secs += (long long)u.tz_offset_minutes * 60;
+    long long sod = secs % 86400;
+    if (sod < 0) sod += 86400;
+    *out = (uint32_t)(sod * 1000);
+    return true;
+  }
+  if (u.has_time_remaining) {
+    // No absolute ETA: current local time plus the time left.
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    tm local{};
+    time_t t = now.tv_sec;
+    if (localtime_r(&t, &local) == nullptr) return false;
+    long long mds = ((((local.tm_hour * 60) + local.tm_min) * 60 + local.tm_sec) * 1000LL) +
+                    (long long)u.time_remaining_seconds * 1000LL;
+    mds %= 86400000LL;
+    if (mds < 0) mds += 86400000LL;
+    *out = (uint32_t)mds;
+    return true;
+  }
+  return false;
+}
+
+// Applies one WidgetUpdate to the cluster's own maneuver widget by calling
+// the real proxy setters. Only setters whose meaning is fully pinned down are
+// used: lane guidance needs the stock lane-type enum first, so it is
+// deliberately left out for now (see docs/DESIGN_NOTES.md).
+static void ApplyWidgetUpdate(const Iap2WidgetUpdate &u) {
+  void *proxy = g_live_proxy.load(std::memory_order_acquire);
+  if (proxy == nullptr) return;
+
+  using Scalar2Fn = void (*)(void *, uint32_t, uint32_t);
+  using Scalar1Fn = void (*)(void *, uint32_t);
+  using RefFn = void (*)(void *, const void *);  // Qt value passed by const&
+  using VoidFn = void (*)(void *);
+  static Scalar2Fn set_pictogram = nullptr;
+  static Scalar2Fn set_instruction_distance = nullptr;
+  static Scalar1Fn set_distance_to_destination = nullptr;
+  static RefFn set_arrival_time = nullptr;
+  static Scalar1Fn set_navigation_status = nullptr;
+  static void *set_street = nullptr;
+  static VoidFn send_fn = nullptr;
+  static bool resolved = false;
+  if (!resolved) {
+    resolved = true;
+    set_pictogram = reinterpret_cast<Scalar2Fn>(ResolveNext(
+        "_ZN22CNavExportDisplayProxy23setInstructionPictogramEN17INavExportDisplay10EPictogramENS0_22ETelecodingUsageStatusE"));
+    set_instruction_distance = reinterpret_cast<Scalar2Fn>(ResolveNext(
+        "_ZN22CNavExportDisplayProxy22setInstructionDistanceEjN17INavExportDisplay22ETelecodingUsageStatusE"));
+    set_distance_to_destination = reinterpret_cast<Scalar1Fn>(
+        ResolveNext("_ZN22CNavExportDisplayProxy24setDistanceToDestinationEj"));
+    set_arrival_time = reinterpret_cast<RefFn>(
+        ResolveNext("_ZN22CNavExportDisplayProxy14setArrivalTimeERK5QTime"));
+    set_navigation_status = reinterpret_cast<Scalar1Fn>(
+        ResolveNext("_ZN22CNavExportDisplayProxy19setNavigationStatusEN17INavExportDisplay7EStatusE"));
+    set_street = ResolveNext("_ZN22CNavExportDisplayProxy13setStreetNameERK7QString");
+    send_fn = reinterpret_cast<VoidFn>(ResolveNext("_ZN22CNavExportDisplayProxy4sendEv"));
+  }
+
+  // The stock navigation logic passes usage status 1 while guidance is
+  // active for the instruction pictogram and distance; use the same value.
+  const uint32_t kUsageActive = 1;
+  // The guidance line appears only once the widget's navigation status says
+  // guidance is running. The stock EStatus->signal map turns EStatus 0 into
+  // the "active" value the car's own navigation uses while guiding.
+  const uint32_t kStatusActive = 0;
+
+  if (set_navigation_status != nullptr) {
+    set_navigation_status(proxy, kStatusActive);
+  }
+  if (set_pictogram != nullptr) {
+    set_pictogram(proxy, u.pictogram, kUsageActive);
+  }
+  if (set_instruction_distance != nullptr && u.has_instruction_distance) {
+    set_instruction_distance(proxy, u.instruction_distance_m, kUsageActive);
+  }
+  if (set_distance_to_destination != nullptr && u.has_distance_to_destination) {
+    set_distance_to_destination(proxy, u.distance_to_destination_m);
+  }
+  if (set_street != nullptr && u.has_street_name && u.street_name[0] != '\0') {
+    SetStreetName(proxy, set_street, u.street_name);
+  }
+  if (set_arrival_time != nullptr) {
+    uint32_t mds = 0;
+    if (ComputeArrivalTime(u, &mds)) set_arrival_time(proxy, &mds);
+  }
+  if (send_fn != nullptr) send_fn(proxy);
+}
+
+// Applies lane guidance to the cluster's lane strip by building the exact
+// QVector<ELaneGuidanceType> the stock setter expects and calling it. The
+// QVector holds one lane-type value per lane, left to right; the setter
+// centres them in its eight slots itself.
+//
+// Qt5's QVector<T> is a single pointer to an implicitly-shared QArrayData
+// header, which is why this can be built without Qt headers: allocate a
+// header for `count` 4-byte elements, set its size, write the values at the
+// header's data offset, then hand the one-pointer vector to the stock setter.
+static void ApplyLaneGuidance(const uint8_t *lane_types, size_t count) {
+  void *proxy = g_live_proxy.load(std::memory_order_acquire);
+  if (proxy == nullptr || lane_types == nullptr || count == 0 || count > 8) return;
+
+  using AllocFn = void *(*)(uint32_t, uint32_t, uint32_t, uint32_t);
+  using DeallocFn = void (*)(void *, uint32_t, uint32_t);
+  using RefFn = void (*)(void *, const void *);
+  using Scalar1Fn = void (*)(void *, uint32_t);
+  using VoidFn = void (*)(void *);
+  static AllocFn alloc_fn = nullptr;
+  static DeallocFn dealloc_fn = nullptr;
+  static RefFn set_lane = nullptr;
+  static Scalar1Fn set_lane_visibility = nullptr;
+  static VoidFn send_fn = nullptr;
+  static bool resolved = false;
+  if (!resolved) {
+    resolved = true;
+    alloc_fn = reinterpret_cast<AllocFn>(dlsym(RTLD_DEFAULT,
+        "_ZN10QArrayData8allocateEjjj6QFlagsINS_16AllocationOptionEE"));
+    dealloc_fn = reinterpret_cast<DeallocFn>(dlsym(RTLD_DEFAULT, "_ZN10QArrayData10deallocateEPS_jj"));
+    set_lane = reinterpret_cast<RefFn>(ResolveNext(
+        "_ZN22CNavExportDisplayProxy15setLaneGuidanceERK7QVectorIN17INavExportDisplay17ELaneGuidanceTypeEE"));
+    set_lane_visibility = reinterpret_cast<Scalar1Fn>(ResolveNext(
+        "_ZN22CNavExportDisplayProxy25setLaneGuidanceVisibilityEN17INavExportDisplay11EVisibilityE"));
+    send_fn = reinterpret_cast<VoidFn>(ResolveNext("_ZN22CNavExportDisplayProxy4sendEv"));
+  }
+  if (alloc_fn == nullptr || dealloc_fn == nullptr || set_lane == nullptr) return;
+
+  // QArrayData header, 4-byte elements, 4-byte alignment, no flags.
+  void *header = alloc_fn(4, 4, (uint32_t)count, 0);
+  if (header == nullptr) return;
+  char *bytes = reinterpret_cast<char *>(header);
+  *reinterpret_cast<uint32_t *>(bytes + 4) = (uint32_t)count;  // size
+  const uint32_t offset = *reinterpret_cast<uint32_t *>(bytes + 12);
+  uint32_t *data = reinterpret_cast<uint32_t *>(bytes + offset);
+  for (size_t i = 0; i < count; ++i) data[i] = lane_types[i];
+
+  struct QVectorOpaque {
+    void *d;
+  } vector{header};
+
+  set_lane(proxy, &vector);
+  if (set_lane_visibility != nullptr) {
+    set_lane_visibility(proxy, 0);  // EVisibility 0 = show
+  }
+  if (send_fn != nullptr) send_fn(proxy);
+  dealloc_fn(header, 4, 4);
+}
+
+// The 300 ms GLib timer: applies a newly decoded phone maneuver (if apply is
+// enabled and the generation changed) and flushes observed changes. No file
 // I/O at all.
 static long g_applied_generation = -1;
 
 static gboolean OnTimerTick(gpointer /*user_data*/) {
+  if (g_apply_enabled) {
+    long gen = g_iap2_generation.load(std::memory_order_acquire);
+    if (gen != g_applied_iap2_generation) {
+      g_applied_iap2_generation = gen;
+      Iap2WidgetUpdate u;
+      bool have = false;
+      uint8_t lane_types[8] = {0};
+      size_t lane_count = 0;
+      pthread_mutex_lock(&g_iap2_mutex);
+      have = BuildWidgetUpdate(g_iap2_model, &u);
+      if (have && u.has_lane_guidance && u.lane_guidance != nullptr) {
+        lane_count = BuildLaneTypes(*u.lane_guidance, lane_types, sizeof(lane_types));
+      }
+      pthread_mutex_unlock(&g_iap2_mutex);
+      // Never apply anything borrowed from inside the lock.
+      u.lane_guidance = nullptr;
+      u.has_lane_guidance = false;
+      if (have) {
+        g_diag.State("iap2 apply pict=%u dist=%u street=\"%s\" lanes=%zu", u.pictogram,
+                     u.has_instruction_distance ? u.instruction_distance_m : 0,
+                     u.has_street_name ? u.street_name : "", lane_count);
+        ApplyWidgetUpdate(u);
+        if (g_apply_lanes_enabled && lane_count > 0) {
+          ApplyLaneGuidance(lane_types, lane_count);
+        }
+      }
+    }
+  }
+
   long gen = g_source.generation.load(std::memory_order_acquire);
   if (gen != g_applied_generation) {
     g_applied_generation = gen;
     g_diag.State("maneuver gen=%ld pict=%u dist=%u lanes=%u street=\"%s\"",
                  gen, g_source.instruction_pictogram, g_source.instruction_distance,
                  g_source.lane_guidance, g_source.street_name);
-    // Applying the submitted maneuver to the widget (calling the real
-    // setters with g_source's values) is the next step — see
-    // docs/DESIGN_NOTES.md. Kept separate from observing so the two
-    // directions stay independent.
   }
   Flush();
   return G_SOURCE_CONTINUE;
@@ -394,7 +642,22 @@ CNavExportDisplayProxy::CNavExportDisplayProxy(ISensorFramework &sensors,
     return;
   }
 
+  // Publish the instance for the apply path (track 1b) before anything else
+  // can try to use it.
+  g_live_proxy.store(this, std::memory_order_release);
+
   g_diag.Init();
+
+  const char *apply_env = getenv("CLUSTER_NAV_MIRROR_APPLY");
+  g_apply_enabled = (apply_env != nullptr && strcmp(apply_env, "1") == 0);
+  const char *lanes_env = getenv("CLUSTER_NAV_MIRROR_APPLY_LANES");
+  g_apply_lanes_enabled = (lanes_env != nullptr && strcmp(lanes_env, "1") == 0);
+  if (g_apply_enabled) {
+    g_diag.State("apply path ENABLED (CLUSTER_NAV_MIRROR_APPLY=1): phone maneuvers will drive the cluster widget");
+  }
+  if (g_apply_lanes_enabled) {
+    g_diag.State("lane-guidance apply ENABLED (CLUSTER_NAV_MIRROR_APPLY_LANES=1)");
+  }
   long tid = syscall(SYS_gettid);
   long pid = getpid();
   g_diag.State("navigation proxy constructed %p, thread %ld%s (pid %ld)",
@@ -517,6 +780,79 @@ void _ZN22CNavExportDisplayProxy38setDetailedInstructionBargraphSegmentsEh(void 
   DispatchSetter(8, self, segments, 0, resolver);
 }
 
+// The rest of the INavExportDisplay setter surface. The three macros below
+// generate a trampoline for one method each: 0, 1 or 2 arguments after
+// `this`. Pointer arguments (QString/QTime/QVector references and enum
+// references) arrive as the pointer in a register, so forwarding them as a
+// uint32_t is exact on 32-bit ARM — and the trampoline still never
+// dereferences anything, it only records and forwards.
+//
+// The valueless void()/void(uint32_t) signatures here intentionally do not
+// declare the real argument types: we never use them, and dlsym resolves the
+// real function by the exact mangled name the macro stringifies.
+#define CLM_FORWARD_0(sym, id)                                                   \
+  void sym(void *self) {                                                         \
+    auto resolver = [](int) -> void * { RESOLVE_REAL_METHOD(#sym) };             \
+    DispatchSetter(id, self, 0, 0, resolver);                                    \
+  }
+
+#define CLM_FORWARD_1(sym, id)                                                   \
+  void sym(void *self, uint32_t a0) {                                            \
+    auto resolver = [](int) -> void * { RESOLVE_REAL_METHOD(#sym) };             \
+    DispatchSetter(id, self, a0, 0, resolver);                                   \
+  }
+
+#define CLM_FORWARD_2(sym, id)                                                   \
+  void sym(void *self, uint32_t a0, uint32_t a1) {                               \
+    auto resolver = [](int) -> void * { RESOLVE_REAL_METHOD(#sym) };             \
+    DispatchSetter(id, self, a0, a1, resolver);                                  \
+  }
+
+// QString / QTime / QVector reference arguments, forwarded opaquely.
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy13setStreetNameERK7QString, 9)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy14setCountryCodeERK7QString, 10)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy14setArrivalTimeERK5QTime, 11)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy24setDistanceToDestinationEj, 12)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy32setDetailedInstructionStreetNameERK7QString, 13)
+CLM_FORWARD_2(
+    _ZN22CNavExportDisplayProxy38setDetailedInstructionDynamicPictogramERK7QVectorI20ESegmentDisplayTypesEN17INavExportDisplay23ERoundaboutSegmentValueE,
+    14)
+CLM_FORWARD_2(
+    _ZN22CNavExportDisplayProxy32setDetailedInstructionRoundaboutERK7QVectorI20ESegmentDisplayTypesEN17INavExportDisplay12EDrivingSideE,
+    15)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy14setDrivingSideEN17INavExportDisplay12EDrivingSideE, 16)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy18setArrivalFlagIconEN17INavExportDisplay11EVisibilityE, 17)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy18setArrivalTimeIconEN17INavExportDisplay11EVisibilityE, 18)
+CLM_FORWARD_1(
+    _ZN22CNavExportDisplayProxy21setSafetyLocationIconEN17INavExportDisplay19ESafetyLocationIconE, 19)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy16setMaxLegalSpeedEh, 20)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy13setSpeedLimitEh, 21)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy28setSpeedDisplayAuthorizationEb, 22)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy15setJunctionViewERKN17INavExportDisplay13EJunctionTypeE,
+              23)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy19setJunctionViewTypeEh, 24)
+CLM_FORWARD_1(
+    _ZN22CNavExportDisplayProxy25setJunctionViewVisibilityEN17INavExportDisplay11EVisibilityE, 25)
+CLM_FORWARD_1(
+    _ZN22CNavExportDisplayProxy28setJunctionViewExitPictogramERKN17INavExportDisplay13EJunctionTypeE,
+    26)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy23setJunctionViewExitNameERK7QString, 27)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy25setJunctionViewShieldTextERK7QString, 28)
+// Lane guidance: a QVector<ELaneGuidanceType> reference plus its visibility.
+CLM_FORWARD_1(
+    _ZN22CNavExportDisplayProxy15setLaneGuidanceERK7QVectorIN17INavExportDisplay17ELaneGuidanceTypeEE,
+    29)
+CLM_FORWARD_1(
+    _ZN22CNavExportDisplayProxy25setLaneGuidanceVisibilityEN17INavExportDisplay11EVisibilityE, 30)
+// Lifecycle and settings notifications.
+CLM_FORWARD_0(_ZN22CNavExportDisplayProxy4initEv, 31)
+CLM_FORWARD_0(_ZN22CNavExportDisplayProxy4sendEv, 32)
+CLM_FORWARD_1(_ZN22CNavExportDisplayProxy14settingUpdatedEN20IApplicationSettings11ESettingKeyE, 33)
+
+#undef CLM_FORWARD_0
+#undef CLM_FORWARD_1
+#undef CLM_FORWARD_2
+
 #undef RESOLVE_REAL_METHOD
 
 void *_ZN22CNavExportDisplayProxyC1ER16ISensorFrameworkR20IApplicationSettings(
@@ -561,6 +897,48 @@ void cluster_nav_mirror_submit_maneuver(uint32_t instruction_pictogram,
   // Publish last: the generation bump is the release that makes all the
   // field writes above visible to the reader (the timer uses acquire).
   s.generation.fetch_add(1, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------
+// Public entry point for an iAP2 Route Guidance source hook. It takes one
+// COMPLETE control message (a whole `0x40 0x40 …` frame, message id 0x5201,
+// 0x5202 or 0x5204) exactly as it came off the wire, and merges it into the
+// shared decoder. The 300 ms timer then derives the widget update from the
+// decoder's state and applies it (when apply is enabled).
+//
+// NAND-safe and allocation-free: the decoder only writes to its own
+// in-memory model. Thread-safe: callable from the iAP2 transport thread.
+// Malformed input changes nothing.
+// ---------------------------------------------------------------------
+void cluster_nav_mirror_submit_iap2(const uint8_t *data, size_t len) {
+  pthread_mutex_lock(&cluster_nav_mirror::g_iap2_mutex);
+  cluster_nav_mirror::Iap2Status status =
+      cluster_nav_mirror::g_iap2_model.FeedMessage(data, len);
+  pthread_mutex_unlock(&cluster_nav_mirror::g_iap2_mutex);
+
+  if (status == cluster_nav_mirror::Iap2Status::kMalformed) {
+    cluster_nav_mirror::g_diag.Err("malformed iAP2 route-guidance message (%zu bytes) ignored", len);
+    return;
+  }
+  cluster_nav_mirror::g_iap2_generation.fetch_add(1, std::memory_order_release);
+}
+
+// Callback for the control-message assembler: one complete message.
+static void ClusterNavMirrorOnIap2Message(void * /*opaque*/, const uint8_t *msg, size_t len) {
+  cluster_nav_mirror_submit_iap2(msg, len);
+}
+
+// ---------------------------------------------------------------------
+// Public entry point for a hook that receives raw iAP2 bytes rather than
+// whole messages (for example the payloads of iAP2 link-layer packets). The
+// assembler finds complete control messages in the stream and forwards each
+// one to cluster_nav_mirror_submit_iap2(). Thread-safe; allocation-free; a
+// partial message is held until the rest arrives.
+// ---------------------------------------------------------------------
+void cluster_nav_mirror_feed_iap2_bytes(const uint8_t *data, size_t len) {
+  pthread_mutex_lock(&cluster_nav_mirror::g_iap2_assembler_mutex);
+  cluster_nav_mirror::g_iap2_assembler.Feed(data, len, ClusterNavMirrorOnIap2Message, nullptr);
+  pthread_mutex_unlock(&cluster_nav_mirror::g_iap2_assembler_mutex);
 }
 
 }  // extern "C"

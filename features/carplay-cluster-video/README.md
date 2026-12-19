@@ -7,7 +7,7 @@ display, instead of capturing or copying whatever happens to be on the
 main screen.
 
 This is the other half of recreating the idea behind NAC UNCHAINED's
-"AA Proxy Cluster Map" as open source. Its sibling component
+cluster-map feature, as open source. Its sibling component
 [`cluster-nav-mirror`](../cluster-nav-mirror/) handles the car's **native**
 turn-by-turn widget (the arrow, lanes, distance and ETA the cluster draws
 itself over CAN). This component handles the **rendered map image** the
@@ -50,8 +50,8 @@ happen to share one screen:
 | 1. Rendered map image | CarPlay second video stream (ALT_SCREEN) | the phone's own map UI, as video | **this component** |
 | 2. Native maneuver widget | the car's CAN nav display | arrow, lane guidance, distance, ETA | [`cluster-nav-mirror`](../cluster-nav-mirror/) |
 
-The original "AA Proxy Cluster Map" feature shows both at once. You can
-build either on its own; together they match the original behaviour.
+The original cluster-map feature shows both at once. You can build either
+on its own; together they match the original behaviour.
 
 ## The approach, in one paragraph
 
