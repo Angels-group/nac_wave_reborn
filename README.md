@@ -1,5 +1,7 @@
 # NAC Wave Reborn
 
+![A Peugeot i-Cockpit: the NAC touchscreen and the digital instrument cluster it drives](assets/title.png)
+
 Open, buildable-from-source implementations of ideas from the
 [NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained) project for
 PSA/Continental NAC infotainment head units — written from scratch, based
