@@ -113,8 +113,25 @@ forward that doesn't depend on trusting an unauditable binary.
 
 ## Licence
 
-TBD — needs to be picked before the first external contribution lands.
-Given the goal (letting anyone rebuild, verify, and fork against their own
-firmware), a permissive licence (MIT/Apache-2.0) fits better than NAC
-UNCHAINED's own noncommercial one, but that's a deliberate decision still
-to be made, not a default.
+**PolyForm Noncommercial License 1.0.0** — the full text is in
+[`LICENSE`](LICENSE), and it is published at
+<https://polyformproject.org/licenses/noncommercial/1.0.0>.
+
+In plain terms:
+
+- **Use it, change it, pass it on** — free of charge, for personal and other
+  noncommercial purposes: research, experiment, your own car, a friend's car.
+- **Not for money.** Selling it, charging to install it, charging to help
+  someone set it up, bundling it into something paid — anything aimed at
+  commercial advantage or monetary compensation — is not permitted. The
+  licence's own "Noncommercial Purposes" section is the definition that applies.
+- **Credit the author.** The copyright and the `Required Notice:` lines travel
+  with every copy and every change, and anything you distribute must name the
+  original author: NacWave Reborn by Angels-group.
+- **Changes stay under these terms.** A modified version may only be passed on
+  under this same licence, with the notices intact.
+- **No warranty.** The software is provided as it is. It has not been run on
+  hardware yet — read a feature's README before using it on your own unit.
+
+The vendored third-party files under `third_party/` keep their own licences,
+as their own READMEs say.
