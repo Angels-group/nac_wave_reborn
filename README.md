@@ -85,8 +85,11 @@ forward that doesn't depend on trusting an unauditable binary.
 ## Credits
 
 - [NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained) — the idea
-  behind every feature in this repository. None of this would exist
-  without that project showing what's possible on this platform first.
+  behind this repository's cluster navigation features. None of this would
+  exist without that project showing what's possible on this platform first.
+- [NAC UNCHAINED, `cluster-modules-10-12`
+  branch](https://github.com/iharkh/nac_unchained/tree/cluster-modules-10-12)
+  — the CarPlay track-text and album-cover features, from that fork.
 - [open-my-nac](https://github.com/ludwig-v/open-my-nac) — the project
   that makes any of this installable in the first place: it turns a cheap
   ESP32-S3 into a USB gadget that roots the NAC and gives you SSH access,
