@@ -1,0 +1,278 @@
+#!/bin/sh
+# ============================================================================
+# NacWave Reborn — the unit side of the installation.
+#
+# Run as root on the unit; install.sh does it over SSH for you. The payload has
+# to be in /tmp/nwr-install (install.sh puts it there).
+#
+#     sh apply.sh --features "carplay-status-bar"   install / refresh
+#     sh apply.sh --status                          report only
+#     sh apply.sh --uninstall                       remove everything
+#
+# It is idempotent: running it again refreshes the files and leaves the marks
+# where they are. The core is always installed — it is the tool's page and the
+# state behind the switches; a feature that is not chosen is simply not patched
+# in, and its row never appears on the page.
+# ============================================================================
+
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/nwr-common.sh"
+
+NWR_MODE=install
+NWR_FEATURES=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --features) NWR_FEATURES=$2; shift 2 ;;
+        --status) NWR_MODE=status; shift ;;
+        --uninstall) NWR_MODE=uninstall; shift ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) nwr_die "unknown option $1" ;;
+    esac
+done
+
+have_feature() {
+    case " $NWR_FEATURES " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# The entry's icon, in every ambiance of the unit's own universes
+#
+# The row asks the theme for the icon by its base name and the theme resolves
+# the pressed and disabled states from it, so all three states go into the theme
+# asset set together — every ambiance, so it does not matter which one is on.
+# ---------------------------------------------------------------------------
+
+nwr_icons_install() {
+    n=0
+    for universe in "$NWR_DATA"/HMIResources/Universes/*; do
+        for ambiance in "$universe"/assets/images/ambiance_*; do
+            target=$ambiance/PP_secondary
+            [ -d "$target" ] || continue
+            for state in nwr nwr_click nwr_disable; do
+                cp "$NWR_PAYLOAD/assets/$state.png" "$target/$state.png"
+            done
+            n=$((n + 1))
+        done
+    done
+    nwr_say "entry icon placed in $n ambiance asset sets"
+}
+
+nwr_icons_remove() {
+    for universe in "$NWR_DATA"/HMIResources/Universes/*; do
+        for ambiance in "$universe"/assets/images/ambiance_*; do
+            target=$ambiance/PP_secondary
+            [ -d "$target" ] || continue
+            rm -f "$target/nwr.png" "$target/nwr_click.png" "$target/nwr_disable.png"
+        done
+    done
+    nwr_say "entry icon removed from the ambiance asset sets"
+}
+
+# ---------------------------------------------------------------------------
+# The core service
+# ---------------------------------------------------------------------------
+
+nwr_service_unit() { echo "$NWR_ROOT/etc/systemd/system/nwr-core.service"; }
+
+# 0 when the service is running, without options the unit's ps may not have
+nwr_service_running() {
+    if systemctl is-active nwr-core.service >/dev/null 2>&1; then
+        return 0
+    fi
+    ps 2>/dev/null | grep -v grep | grep -q nwr_core_service && return 0
+    return 1
+}
+
+nwr_service_install() {
+    program=$NWR_BIN_DIR/nwr_core_service
+    if [ ! -f "$program" ]; then
+        nwr_say "the core service was not built; the switches read the configured state only"
+        return 0
+    fi
+    chmod 755 "$program"
+
+    # The descriptor: what lets the platform's own service client find us. The
+    # unit keeps its own under /usr/share/ovip/AppFwk, so ours goes there too.
+    descriptor=$NWR_ROOT/usr/share/ovip/AppFwk/NacWaveRebornService.xml
+    if [ -f "$NWR_PAYLOAD/service/NacWaveRebornService.xml" ]; then
+        mkdir -p "$(dirname "$descriptor")"
+        cp "$NWR_PAYLOAD/service/NacWaveRebornService.xml" "$descriptor"
+        nwr_say "service descriptor: $descriptor"
+    fi
+
+    # A plain boot file, written to the root filesystem's own partition: the
+    # running root is read-only with a memory layer over it, so anything written
+    # through / is gone at the next boot.
+    unit=$(nwr_service_unit)
+    mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
+    cat > "$unit" <<'EOF'
+[Unit]
+Description=NacWave Reborn core service (the state the tool's features are switched with)
+ConditionPathExists=!/run/prohibit_service_start
+DefaultDependencies=no
+After=systemd-udevd.service
+
+[Service]
+# /opt is mounted by the unit's own early start, possibly after this unit
+# starts, so wait for the program instead of checking it once.
+ExecStart=/bin/sh -c 'until test -x /opt/nac_wave/bin/nwr_core_service; do usleep 100000; done; exec /opt/nac_wave/bin/nwr_core_service'
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=basic.target
+EOF
+    ln -sf ../nwr-core.service "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-core.service"
+    nwr_say "boot file: $unit"
+
+    systemctl daemon-reload 2>/dev/null || true
+    if systemctl start nwr-core.service 2>/dev/null; then
+        nwr_say "core service started"
+    else
+        nwr_say "systemd did not start the service here; it will come up at the next boot,"
+        nwr_say "or start it by hand: /opt/nac_wave/bin/nwr_core_service &"
+    fi
+}
+
+nwr_service_remove() {
+    systemctl stop nwr-core.service 2>/dev/null || true
+    systemctl disable nwr-core.service 2>/dev/null || true
+    rm -f "$(nwr_service_unit)"
+    rm -f "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-core.service"
+    rm -f "$NWR_ROOT/usr/share/ovip/AppFwk/NacWaveRebornService.xml"
+    systemctl daemon-reload 2>/dev/null || true
+    nwr_say "core service removed"
+}
+
+# ---------------------------------------------------------------------------
+# Status
+# ---------------------------------------------------------------------------
+
+nwr_status() {
+    echo "--- NacWave Reborn ---"
+    if [ -f "$NWR_CONFIG_DIR/features" ]; then
+        echo "installed features: $(tr '\n' ' ' < "$NWR_CONFIG_DIR/features")"
+    else
+        echo "installed features: none"
+    fi
+    if [ -f "$NWR_CONFIG_DIR/statusbar" ]; then
+        echo "configured default: $(cat "$NWR_CONFIG_DIR/statusbar")"
+    fi
+    for f in "$(nwr_statusbar_file)" "$(nwr_internet_file)"; do
+        if nwr_patched "$f"; then
+            echo "patched:  $f"
+        else
+            echo "stock:    $f"
+        fi
+    done
+    if [ -f "$NWR_BIN_DIR/nwr_core_service" ]; then
+        echo "core service: installed"
+        if nwr_service_running; then
+            echo "core service: running"
+        else
+            echo "core service: not running"
+        fi
+    else
+        echo "core service: not installed"
+    fi
+    echo "files: $NWR_BASE"
+    echo "backups: $NWR_BACKUP_DIR"
+}
+
+if [ "$NWR_MODE" = status ]; then
+    nwr_status
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Uninstall
+# ---------------------------------------------------------------------------
+
+if [ "$NWR_MODE" = uninstall ]; then
+    nwr_unpatch "$(nwr_statusbar_file)"
+    nwr_unpatch "$(nwr_internet_file)"
+    nwr_icons_remove
+    nwr_service_remove
+    nwr_rm_dir "$(nwr_internet_qml_dir)"
+    nwr_rm_dir "$(nwr_statusbar_qml_dir)"
+    nwr_say "our files removed; the stock screens are back as they were"
+    nwr_ro
+    nwr_status
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+
+[ -d "$NWR_PAYLOAD" ] || nwr_die "the payload is not in $NWR_PAYLOAD"
+
+nwr_mkdirs
+nwr_rw
+
+# --- the core: the page, its entry and its state --------------------------
+
+nwr_say "core: the page and its parts"
+nwr_rm_dir "$(nwr_internet_qml_dir)"
+mkdir -p "$(nwr_internet_qml_dir)"
+for qml in "$NWR_PAYLOAD"/qml/Nwr*.qml; do
+    cp "$qml" "$(nwr_internet_qml_dir)/"
+done
+cp "$NWR_PAYLOAD/VERSION" "$NWR_BASE/version"
+nwr_say "the page is in $(nwr_internet_qml_dir)"
+
+nwr_say "core: the entry and the page in the Connected Apps screen"
+nwr_insert "$(nwr_internet_file)" '^[[:space:]]*id:[[:space:]]*root[[:space:]]*$' \
+    "$NWR_PAYLOAD/blocks/page-overlay.block.qml"
+nwr_insert "$(nwr_internet_file)" '^[[:space:]]*//[[:space:]]*internet_6101_Button_MirrorLink[[:space:]]*$' \
+    "$NWR_PAYLOAD/blocks/entry.block.qml"
+nwr_icons_install
+
+# --- the CarPlay status bar ------------------------------------------------
+
+if have_feature carplay-status-bar; then
+    nwr_say "feature: the CarPlay status bar"
+    nwr_rm_dir "$(nwr_statusbar_qml_dir)"
+    mkdir -p "$(nwr_statusbar_qml_dir)"
+    for qml in "$NWR_PAYLOAD"/qml/CarPlay*.qml "$NWR_PAYLOAD"/qml/TemperatureControl.qml \
+               "$NWR_PAYLOAD"/qml/DottedSeparator.qml; do
+        [ -f "$qml" ] && cp "$qml" "$(nwr_statusbar_qml_dir)/"
+    done
+    nwr_copy "$NWR_PAYLOAD/service/nwr_core_service" "$NWR_BIN_DIR/nwr_core_service"
+    nwr_insert "$(nwr_statusbar_file)" '^[[:space:]]*id:[[:space:]]*idScreenUILogicZ5[[:space:]]*$' \
+        "$NWR_PAYLOAD/blocks/statusbar.block.qml"
+else
+    nwr_say "feature: the CarPlay status bar was not chosen"
+    nwr_unpatch "$(nwr_statusbar_file)"
+    nwr_rm_dir "$(nwr_statusbar_qml_dir)"
+fi
+
+# --- the CarPlay music feature ---------------------------------------------
+
+if have_feature carplay-music-info; then
+    nwr_say "feature: CarPlay music on the cluster"
+    nwr_copy "$NWR_PAYLOAD/lib-carplay_music_info.so" "$NWR_LIB_DIR/carplay_music_info.so"
+    nwr_say "the library is in $NWR_LIB_DIR; nothing loads it yet, so nothing calls it"
+    nwr_say "(the component that observes a track change is not built: see that feature's design notes)"
+fi
+
+# --- what is installed, and what is on -------------------------------------
+
+printf '%s\n' $NWR_FEATURES | grep . > "$NWR_CONFIG_DIR/features" || : > "$NWR_CONFIG_DIR/features"
+if have_feature carplay-status-bar; then
+    echo "statusbar=1" > "$NWR_CONFIG_DIR/statusbar"
+else
+    echo "statusbar=0" > "$NWR_CONFIG_DIR/statusbar"
+fi
+
+nwr_service_install
+
+nwr_ro
+nwr_say "done"
+nwr_status

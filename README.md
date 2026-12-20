@@ -43,6 +43,8 @@ feature's own README states exactly how far it got.
 | [`cluster-nav-mirror`](features/cluster-nav-mirror/) | Observes the navigation app's turn-by-turn updates (destined for the instrument cluster's native CAN display) and caches them for a second consumer, without touching the native display or the main screen; also decodes a phone's iAP2 Route Guidance messages | Observer covering the whole `INavExportDisplay` setter surface plus a strict, host-unit-tested iAP2 Route Guidance decoder (0x5201/0x5202/0x5204) with a phone-maneuver→widget-pictogram mapping and lane guidance; an opt-in, off-by-default apply path feeds the real widget setters; compiles & links for the real ARM target; the iAP2 transport hook and the actual second-screen transport aren't done yet; **never run on hardware** |
 | [`carplay-cluster-video`](features/carplay-cluster-video/) | Routes the iPhone's own CarPlay map picture onto the cluster as a second CarPlay video stream (the rendered-map half of the feature `cluster-nav-mirror` complements) | Design written; two pieces built and compiling/linking for ARM — the video decoder (over `libvpu.so.4`) and the cluster output (an `eglSwapBuffers` interposer giving CarPlay priority on the cluster, NV12→RGB in GLES2); the CarPlay session side isn't built; **never run on hardware** |
 | [`carplay-music-info`](features/carplay-music-info/) | The iPhone's CarPlay now-playing information — track title, album and artist — on the instrument cluster (standalone; unrelated to navigation) | **Built** (host-tested; compiles/links for ARM): the track text goes to the cluster's own media display through the head unit's export service (`SendSignals` over D-Bus, via GDBus). The cluster's media display on this firmware carries text only, so the feature sends no picture. Where to hook a track change is still a car-side choice; **never run on hardware** |
+| [`carplay-status-bar`](features/carplay-status-bar/) | The reduced status bar shown while CarPlay is on top of the head unit's screen: the outside temperature, climate quick controls (warmer / cooler around each cabin temperature) and the clock. The cabin's own air state — recirculation, A/C, automatic mode, fan, airflow — stays the unit's own panel, shown as it is; the wide bar of the application screens is not touched | **Written**, with its part of the installation: the bar, its quick controls and the crop of the unit's own air-state panel are complete, it draws itself only once it is switched on, and the installation patches the unit's CarPlay status bar screen with a marked block. Installing the feature and enabling it are two different things, on purpose; **never run on hardware** |
+| [`nacwavereborn-core`](features/nacwavereborn-core/) | The tool's own page, opened from the Connected Apps screen in place of MirrorLink: one row per installed feature that has something to switch (the CarPlay status bar, for now), the tool's version — and the service that carries the state behind those switches | **Written**, with its part of the installation: the page and its rows (only for installed features), the system's own two-state switch, the entry, the version read-out and the core service (GLib's GDBus; the state's half host-tested, both sources cross-compiling for ARM) are complete, and the installation patches the Connected Apps screen with marked blocks. What still has to be settled on a car is listed in `install/README.md`; **never run on hardware** |
 
 More features will be added over time — see `docs/` for the backlog and
 `CONTRIBUTING.md` for how to pick one up.
@@ -63,6 +65,18 @@ More features will be added over time — see `docs/` for the backlog and
   documents how to confirm the method names you depend on exist in your
   own target firmware before trusting a port — a check, not a binary
   hash.
+
+## Installing it on a unit
+
+`./install.sh --host root@UNIT` — run on a computer, against a unit that is
+already reachable as root. It recognises the firmware before writing anything,
+asks which features to install (the core is always in, all features start
+switched on), cross-builds what the target needs, and then does the work on the
+unit: our files into `/opt/nac_wave`, marked blocks into the unit's own screens
+(with a backup of every file touched), the configuration, and the core service.
+`--status` reports what is there, `--uninstall` takes it all off again. Read
+`install/README.md` for the whole process, what is written where, and what still
+has to be checked on a car.
 
 ## Getting started
 

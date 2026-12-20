@@ -35,6 +35,11 @@ assembly needed for the standard library itself:
 brew install zig   # one-time, ~250 MB with its llvm/lld dependencies
 ```
 
+The installer does this for you: `install.sh` checks for `zig`, `pkg-config` and
+the glib development headers before it builds anything, and installs what is
+missing (Homebrew on macOS, the distribution's package manager on Linux). See
+`install/README.md`.
+
 ```sh
 zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared \
   -O2 -s \
@@ -246,11 +251,92 @@ c++ -std=c++17 -Wall -Wextra -O2 \
   -o /tmp/cmi_media && /tmp/cmi_media
 ```
 
+## QML features (screens and components)
+
+Not every feature here is a `.so`. Two of them —
+[`carplay-status-bar`](features/carplay-status-bar/) and
+[`nacwavereborn-core`](features/nacwavereborn-core/) — are QML: they add
+screens and components to the head unit's own UI, which is data the unit loads
+at start-up, not code that has to be cross-compiled. There is nothing to build
+for them, and their source is in each feature's `src/qml/`.
+
+They are put in place by the tool's installation, which:
+
+- adds the feature's files to the head unit's UI data, so the unit's own screens
+  can load them;
+- inserts a **marked block** into the stock screen the feature belongs to, so
+  the stock file itself is never replaced and the block can be removed again;
+- keeps a backup of every stock file it touches, and reports its state.
+
+That approach — a marked insertion with a backup and an uninstall, rather than
+a replaced file — is taken from NAC UNCHAINED's `03_True_Fullscreen`
+module, which is also how a feature survives a firmware update: the stock files
+come back, and the marked block is applied again on top of the new ones.
+
+Nothing in a QML feature writes to the car's storage at runtime: what a switch
+changes lives in memory (see the core feature's design notes), and the
+installation's own writes happen once, when it is run.
+
+## Building `nacwavereborn-core`'s service
+
+One program, from two sources: the state's own rules (plain C — no D-Bus, no
+target) and the service itself (GLib's GDBus, which the unit already has).
+
+```sh
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2 \
+  $(pkg-config --cflags gio-2.0) \
+  -c features/nacwavereborn-core/src/service/nwr_state.c
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2 \
+  $(pkg-config --cflags gio-2.0) \
+  -c features/nacwavereborn-core/src/service/nwr_core_service.c
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -O2 -s <objects> \
+  -Larm_libs -lgio-2.0 -lglib-2.0 -o nwr_core_service
+```
+
+The `-I` paths are the host's glib headers, for the same reason as in the
+sections above; `-L`/`-l` are the target's own glib and gio. The `NEEDED`/`GLIBC`
+check after the build should report `libgio-2.0.so.0`, `libglib-2.0.so.0` and
+`libc.so.6`, with the ceiling the target's glibc has.
+
+The state's half is host-testable on its own:
+
+```sh
+cc -std=c11 -Wall -Wextra -O2 \
+  features/nacwavereborn-core/src/service/nwr_state.c \
+  features/nacwavereborn-core/tests/nwr_state_test.c \
+  -o /tmp/nwr_state_test && /tmp/nwr_state_test
+```
+
+The installation's own part -- the marked-block logic that changes the unit's
+screens -- is host-testable as well:
+
+```sh
+sh install/tests/patch_test.sh
+```
+
+The service itself runs on a development machine too: it takes the two state
+paths and the bus name as options, and `--print` reports the state it would
+start with and exits without needing a bus.
+
+```sh
+cc -Wall -Wextra -O2 $(pkg-config --cflags --libs gio-2.0) \
+  features/nacwavereborn-core/src/service/nwr_core_service.c \
+  features/nacwavereborn-core/src/service/nwr_state.c \
+  -o /tmp/nwr_core_service && /tmp/nwr_core_service --print
+```
+
+Both were run while this feature was written: the state test passes, and both
+sources compile for `arm-linux-gnueabi.2.11`/`cortex_a9` as `ELF 32-bit LSB
+relocatable, ARM, EABI5`. The service has not been put on a bus yet — see the
+feature's design notes for what still has to be checked on a car.
+
 ## What we have NOT verified yet
 
-- Running any built artifact on real NAC hardware. Everything in this
-  repository so far "compiles, links, and exports the right method
-  names" — necessary, nowhere near sufficient.
+- Running anything here on real NAC hardware — neither a built artifact nor
+  a QML feature. Everything in this repository so far "compiles, links, and
+  exports the right method names" (or, for the QML features, "is written from
+  the unit's own screens and uses only what they use") — necessary, nowhere
+  near sufficient.
 - A reliable way to match the NAC's C++ ABI (RTTI layout, exception
   handling tables) for classes whose layout we don't control. So far we
   sidestep this everywhere by never touching a field of a proprietary

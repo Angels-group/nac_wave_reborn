@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+  NacWaveRebornService — the descriptor the head unit's service framework reads
+  to find the tool's core service.
+
+  This file is the tool's own; nothing in it comes from the unit. The schema is
+  the one the unit's own descriptors use (they live beside this file under
+  /usr/share/ovip/AppFwk), so the framework, and the service client the unit's
+  own screens use, can find this service the same way they find the unit's own.
+
+  The service itself is nwr_core_service (see src/service/nwr_core_service.c):
+  it owns the bus name below and answers the interface below. Whoever installs
+  the tool decides where the descriptor and the program go and how the program
+  is started — the design notes have the open questions.
+-->
+<SFW version="1.1">
+    <service>
+        <name>NacWaveRebornService</name>
+        <filepath>/usr/bin/nwr_core_service</filepath>
+        <description>NacWave Reborn core service: the state the tool's features are switched with</description>
+        <interface>
+            <name>continental.services.INacWaveRebornService</name>
+            <version>1.0</version>
+            <description>NacWave Reborn core service interface</description>
+            <capabilities></capabilities>
+            <customproperty key="servicetype">system</customproperty>
+            <customproperty key="bustype">dbus_system</customproperty>
+            <customproperty key="busname">com.nacwavereborn.Service</customproperty>
+        </interface>
+    </service>
+</SFW>

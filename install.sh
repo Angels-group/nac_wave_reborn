@@ -1,0 +1,483 @@
+#!/bin/sh
+# ============================================================================
+# NacWave Reborn — installer, run on the computer.
+#
+#     ./install.sh --host root@192.168.1.50
+#     ./install.sh --host root@192.168.1.50 --status
+#     ./install.sh --host root@192.168.1.50 --uninstall
+#
+# The unit is expected to be reachable over SSH with root (a rooted NAC with the
+# usual telnet/SSH from the rooting tool). Nothing is written on the unit before
+# the firmware has been recognised: a version is known by its own files, not by
+# its name (install/firmware.conf holds the one this tool is written for and the
+# MD5 of four stock files), and an unrecognised unit is left alone unless
+# --force is passed.
+#
+# What it does, in order:
+#   1. connects, reads the firmware version and checks the markers
+#   2. shows the features that can be installed (the core is always in; all of
+#      them are on by default)
+#   3. builds what has to be built for the target (the core service, and the
+#      CarPlay music feature's library when it is chosen)
+#   4. packs the payload and sends it to the unit's /tmp
+#   5. runs the unit side, which copies the files, patches the unit's own
+#      screens with marked blocks, keeps backups, writes the configuration and
+#      starts the service
+#   6. reports what is installed and what is switched on
+#
+# The unit side is /tmp/nwr-install/unit/apply.sh; it can also be run by hand
+# over SSH. Everything the installation leaves behind lives in /opt/nac_wave
+# (persistent) and in the unit's own UI data, with a backup of every stock file
+# it touches.
+#
+# Options:
+#   --host HOST        root@UNIT (or NWR_HOST); required unless NWR_HOST is set
+#   --features LIST    comma separated, e.g. carplay-status-bar
+#   --all / --none     no menu: everything / nothing
+#   --force            install even when the firmware is not recognised
+#   --yes              never ask: install what is missing, and go ahead
+#   --no-toolchain     never install anything on this computer
+#   --no-build         use the binaries already in build/ (no cross build)
+#   --status           report only, change nothing
+#   --uninstall        remove everything this tool installed
+#   --reboot           reboot the unit at the end
+#   --dry-run          say what would be done (needs no unit)
+# ============================================================================
+
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/install/firmware.conf"
+
+NWR_HOST=${NWR_HOST:-}
+NWR_FEATURES=""
+NWR_MODE=install
+NWR_FORCE=0
+NWR_ASSUME_YES=0
+NWR_TOOLCHAIN=1
+NWR_BUILD=1
+NWR_REBOOT=0
+NWR_DRY=0
+
+CORE=core
+KNOWN_FEATURES="carplay-status-bar carplay-music-info"
+
+say() { echo "[NWR] $*"; }
+die() { echo "[NWR] ERROR: $*" >&2; exit 1; }
+banner() { echo; echo "=== $* ==="; }
+
+usage() {
+    sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --host) NWR_HOST=$2; shift 2 ;;
+        --features) NWR_FEATURES=$2; shift 2 ;;
+        --all) NWR_FEATURES=$KNOWN_FEATURES; shift ;;
+        --none) NWR_FEATURES=""; shift ;;
+        --force) NWR_FORCE=1; shift ;;
+        --yes) NWR_ASSUME_YES=1; shift ;;
+        --no-toolchain) NWR_TOOLCHAIN=0; shift ;;
+        --no-build) NWR_BUILD=0; shift ;;
+        --status) NWR_MODE=status; shift ;;
+        --uninstall) NWR_MODE=uninstall; shift ;;
+        --reboot) NWR_REBOOT=1; shift ;;
+        --dry-run) NWR_DRY=1; shift ;;
+        -h|--help) usage ;;
+        *) die "unknown option $1 (try --help)" ;;
+    esac
+done
+
+[ -n "$NWR_HOST" ] || [ "$NWR_DRY" = 1 ] || die "no unit: pass --host root@UNIT or set NWR_HOST"
+[ -f "$HERE/install/unit/apply.sh" ] || die "install/ payload missing next to install.sh"
+
+# ---------------------------------------------------------------------------
+# Talking to the unit
+# ---------------------------------------------------------------------------
+
+SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no"
+
+run() { # command... — runs on the unit
+    # shellcheck disable=SC2086
+    ssh $SSH_OPTS "$NWR_HOST" "$@"
+}
+
+target() { # PATH — a unit path that must exist
+    run "[ -e '$1' ] && echo yes || echo no" | grep -q yes
+}
+
+# ---------------------------------------------------------------------------
+# 1. The unit and its firmware
+# ---------------------------------------------------------------------------
+
+banner "unit"
+if [ "$NWR_DRY" = 1 ]; then
+    say "dry run: no unit is contacted"
+else
+    say "connecting to $NWR_HOST ..."
+    run "echo connected" >/dev/null 2>&1 || die "cannot reach $NWR_HOST over SSH"
+    say "connected"
+fi
+
+# What the unit side needs. Checked before anything else, so that a missing
+# tool is reported as itself and not as a firmware that does not match.
+unit_prereq() {
+    [ "$NWR_DRY" = 1 ] && return 0
+    missing=$(run "for t in md5sum tar awk sed grep mount sync which; do which \$t >/dev/null 2>&1 || echo \$t; done" || true)
+    missing=$(printf '%s\n' $missing | tr '\n' ' ')
+    if [ -n "$missing" ]; then
+        say "the unit is missing: $missing"
+        case " $missing " in
+            *" md5sum "*|*" tar "*|*" awk "*|*" sed "*)
+                die "the installation cannot run on this unit without these" ;;
+        esac
+    else
+        say "the unit has everything the installation needs"
+    fi
+}
+
+firmware_check() {
+    if [ "$NWR_DRY" = 1 ]; then
+        say "dry run: firmware not checked (it would have to be $NWR_FW_VERSION)"
+        return 0
+    fi
+    say "reading the unit's firmware ..."
+    version=$(run "sed -n 's/^VERSION_ID=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p' /etc/os-release | head -n 1" || true)
+    say "unit reports: ${version:-unknown}"
+
+    missing=0
+    for marker in $(printf '%s\n' "$NWR_FW_MARKERS" | grep -v '^[[:space:]]*$'); do
+        want=${marker%% *}
+        path=${marker#* }
+        got=$(run "md5sum '$path' 2>/dev/null | cut -d' ' -f1" || true)
+        if [ "$got" = "$want" ]; then
+            say "ok   $path"
+        else
+            say "MISMATCH $path (want $want, have ${got:-none})"
+            missing=$((missing + 1))
+        fi
+    done
+
+    if [ "$missing" = 0 ]; then
+        say "firmware recognised: $NWR_FW_VERSION"
+        return 0
+    fi
+
+    case "$version" in
+        *"$NWR_FW_NAME_MATCH"*) say "the version name matches $NWR_FW_VERSION, but $missing marker file(s) do not" ;;
+        *) say "this is not $NWR_FW_VERSION" ;;
+    esac
+    if [ "$NWR_FORCE" = 1 ]; then
+        say "--force: installing anyway"
+        return 0
+    fi
+    die "this firmware is not recognised; nothing was changed. Use --force to install anyway"
+}
+
+banner "the unit's own tools"
+unit_prereq
+
+banner "firmware"
+firmware_check
+
+# ---------------------------------------------------------------------------
+# 2. What to install
+# ---------------------------------------------------------------------------
+
+feature_title() {
+    case "$1" in
+        carplay-status-bar) echo "our status bar on the CarPlay screen (climate controls, clock)" ;;
+        carplay-music-info) echo "the track title/album/artist on the cluster  [library only: nothing calls it yet]" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+menu() {
+    # every feature starts switched on, as asked for
+    chosen=$KNOWN_FEATURES
+    if [ -t 0 ] && [ -t 1 ]; then
+        say "the core is always installed: without it nothing else works."
+        say "toggle with the number, Enter installs:"
+        while :; do
+            n=0
+            for f in $KNOWN_FEATURES; do
+                n=$((n + 1))
+                mark=" "
+                case " $chosen " in *" $f "*) mark="x" ;; esac
+                printf '  %d) [%s] %-22s %s\n' "$n" "$mark" "$f" "$(feature_title "$f")"
+            done
+            printf 'Enter = install, or a number to toggle: '
+            read -r answer || answer=""
+            [ -n "$answer" ] || break
+            pick=""
+            i=0
+            for f in $KNOWN_FEATURES; do
+                i=$((i + 1))
+                [ "$i" = "$answer" ] && pick=$f
+            done
+            [ -n "$pick" ] || { say "no such number"; continue; }
+            case " $chosen " in
+                *" $pick "*) chosen=$(echo "$chosen" | sed "s/\b$pick\b//") ;;
+                *) chosen="$chosen $pick" ;;
+            esac
+        done
+    fi
+    # normalise the spaces
+    NWR_FEATURES=$(printf '%s\n' $chosen | tr '\n' ' ' | sed 's/^ //; s/ $//')
+}
+
+banner "features"
+case "$NWR_MODE" in
+    status|uninstall)
+        say "$NWR_MODE: no menu"
+        NWR_FEATURES=$KNOWN_FEATURES
+        ;;
+    *)
+        if [ -n "$NWR_FEATURES" ]; then
+            say "chosen on the command line: ${NWR_FEATURES:-none}"
+        else
+            menu
+            say "chosen: ${NWR_FEATURES:-none}"
+        fi
+        ;;
+esac
+
+for f in $NWR_FEATURES; do
+    case " $KNOWN_FEATURES " in *" $f "*) ;; *) die "unknown feature: $f" ;; esac
+done
+
+if [ "$NWR_MODE" = install ] && [ -z "$NWR_FEATURES" ]; then
+    say "no feature chosen; the core alone will be installed"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Building what the target needs
+# ---------------------------------------------------------------------------
+
+banner "build"
+BUILD_DIR=$HERE/build
+mkdir -p "$BUILD_DIR"
+
+need_service() {
+    for f in $NWR_FEATURES; do
+        [ "$f" = carplay-status-bar ] && return 0
+    done
+    return 1
+}
+
+need_music_info() {
+    for f in $NWR_FEATURES; do
+        [ "$f" = carplay-music-info ] && return 0
+    done
+    return 1
+}
+
+# Everything the build needs, on this computer. Missing pieces are installed
+# here rather than reported, so that a first run does not stop half way.
+missing_tools() {
+    for tool in ssh tar gzip zig pkg-config; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "$tool"
+        fi
+    done
+    if command -v pkg-config >/dev/null 2>&1 && ! pkg-config --exists gio-2.0 2>/dev/null; then
+        echo "glib-headers"
+    fi
+}
+
+install_tools() {
+    if [ "$(uname -s)" = Darwin ]; then
+        if command -v brew >/dev/null 2>&1; then
+            brew install zig pkgconf glib
+        else
+            say "Homebrew is not installed. Get it from https://brew.sh, then run:"
+            say "  brew install zig pkgconf glib"
+            return 1
+        fi
+    elif command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get update && sudo apt-get install -y pkg-config libglib2.0-dev zig
+    elif command -v dnf >/dev/null 2>&1; then
+        sudo dnf install -y pkgconf-pkg-config glib2-devel zig
+    elif command -v pacman >/dev/null 2>&1; then
+        sudo pacman -S --needed --noconfirm pkgconf glib2 zig
+    else
+        say "no package manager found: install zig, pkg-config and the glib"
+        say "development headers by hand (see BUILDING.md)"
+        return 1
+    fi
+}
+
+toolchain() {
+    if [ "$NWR_TOOLCHAIN" = 0 ]; then
+        say "toolchain: left alone (--no-toolchain)"
+        return 0
+    fi
+    missing=$(missing_tools | tr '\n' ' ')
+    if [ -z "$missing" ]; then
+        say "toolchain: ssh, tar, gzip, zig, pkg-config and the glib headers are all here"
+        return 0
+    fi
+    say "missing on this computer: $missing"
+    if [ "$NWR_DRY" = 1 ]; then
+        say "dry run: they would be installed"
+        return 0
+    fi
+    if [ "$NWR_ASSUME_YES" != 1 ]; then
+        printf '[NWR] install them now? [Y/n] '
+        read -r answer || answer=""
+        case "$answer" in
+            [nN]*) die "the build needs them; install them and run this again" ;;
+        esac
+    fi
+    install_tools || die "could not install them (see the lines above)"
+    missing=$(missing_tools | tr '\n' ' ')
+    [ -z "$missing" ] || die "still missing: $missing"
+    say "toolchain: ready"
+}
+
+# The check runs even in a dry run: it says what this computer would need.
+if [ "$NWR_MODE" = install ]; then
+    toolchain
+fi
+
+if [ "$NWR_DRY" = 1 ] || [ "$NWR_BUILD" = 0 ] || [ "$NWR_MODE" != install ]; then
+    say "skipping the build"
+else
+
+    # The linker wants the target's own glib and gio. Pull them from the unit
+    # once and keep them here (build/ is not committed).
+    LIBS=$BUILD_DIR/arm_libs
+    if [ ! -f "$LIBS/libglib-2.0.so" ] || [ ! -f "$LIBS/libgio-2.0.so" ]; then
+        say "copying the unit's glib and gio for the link ..."
+        mkdir -p "$LIBS"
+        for lib in libglib-2.0.so.0 libgobject-2.0.so.0 libgmodule-2.0.so.0 libgio-2.0.so.0; do
+            base=$(echo "$lib" | sed 's/\.so\..*/.so/')
+            run "cat /usr/lib/$lib" > "$LIBS/$base" 2>/dev/null || die "cannot read /usr/lib/$lib on the unit"
+        done
+        say "kept in $LIBS"
+    fi
+
+    CFLAGS_TARGET="-target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2"
+    GLIB_CFLAGS=$(pkg-config --cflags gio-2.0)
+
+    if need_service; then
+        say "building the core service ..."
+        # shellcheck disable=SC2086
+        zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/nacwavereborn-core/src/service/nwr_state.c" \
+            -o "$BUILD_DIR/nwr_state.o"
+        # shellcheck disable=SC2086
+        zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/nacwavereborn-core/src/service/nwr_core_service.c" \
+            -o "$BUILD_DIR/nwr_core_service.o"
+        zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -O2 -s \
+            "$BUILD_DIR/nwr_state.o" "$BUILD_DIR/nwr_core_service.o" \
+            -L"$LIBS" -lgio-2.0 -lgobject-2.0 -lglib-2.0 \
+            -o "$BUILD_DIR/nwr_core_service"
+        say "built $BUILD_DIR/nwr_core_service"
+    fi
+
+    if need_music_info; then
+        say "building the CarPlay music feature ..."
+        # shellcheck disable=SC2086
+        zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -O2 \
+            $GLIB_CFLAGS -I"$HERE/features/carplay-music-info/src" \
+            -c "$HERE/features/carplay-music-info/src/cluster_media_export.cpp" \
+            -o "$BUILD_DIR/cluster_media_export.o"
+        # shellcheck disable=SC2086
+        zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -O2 \
+            $GLIB_CFLAGS -I"$HERE/features/carplay-music-info/src" \
+            -c "$HERE/features/carplay-music-info/src/export_service_client.cpp" \
+            -o "$BUILD_DIR/export_service_client.o"
+        zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -shared -O2 -s \
+            "$BUILD_DIR/cluster_media_export.o" "$BUILD_DIR/export_service_client.o" \
+            -L"$LIBS" -lgio-2.0 -lgobject-2.0 -lglib-2.0 \
+            -o "$BUILD_DIR/carplay_music_info.so"
+        say "built $BUILD_DIR/carplay_music_info.so"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Packing and sending the payload
+# ---------------------------------------------------------------------------
+
+STAGE=$BUILD_DIR/stage
+banner "payload"
+
+pack() {
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE/unit" "$STAGE/qml" "$STAGE/blocks" "$STAGE/assets" "$STAGE/service"
+
+    cp "$HERE"/install/unit/*.sh "$STAGE/unit/"
+    cp "$HERE"/install/firmware.conf "$STAGE/unit/"
+    cp "$HERE"/features/carplay-status-bar/src/qml/*.qml "$STAGE/qml/"
+    cp "$HERE"/features/nacwavereborn-core/src/qml/*.qml "$STAGE/qml/"
+    cp "$HERE"/features/nacwavereborn-core/src/assets/nwr*.png "$STAGE/assets/"
+    cp "$HERE"/features/nacwavereborn-core/VERSION "$STAGE/VERSION"
+    cp "$HERE"/features/carplay-status-bar/install/statusbar.block.qml "$STAGE/blocks/"
+    cp "$HERE"/features/nacwavereborn-core/install/page-overlay.block.qml "$STAGE/blocks/"
+    cp "$HERE"/features/nacwavereborn-core/install/entry.block.qml "$STAGE/blocks/"
+    cp "$HERE"/features/nacwavereborn-core/src/service/NacWaveRebornService.xml "$STAGE/service/"
+
+    if [ -f "$BUILD_DIR/nwr_core_service" ]; then
+        cp "$BUILD_DIR/nwr_core_service" "$STAGE/service/"
+    fi
+    if [ -f "$BUILD_DIR/carplay_music_info.so" ]; then
+        cp "$BUILD_DIR/carplay_music_info.so" "$STAGE/lib-carplay_music_info.so"
+    fi
+
+    (cd "$STAGE" && tar -cf - .) | gzip -9 > "$BUILD_DIR/payload.tar.gz"
+    say "payload: $(wc -c < "$BUILD_DIR/payload.tar.gz" | tr -d ' ') bytes"
+}
+
+if [ "$NWR_DRY" = 1 ]; then
+    say "dry run: payload not packed"
+else
+    pack
+    say "sending the payload ..."
+    gzip -dc < "$BUILD_DIR/payload.tar.gz" | run "rm -rf /tmp/nwr-install && mkdir -p /tmp/nwr-install && tar -xf - -C /tmp/nwr-install" \
+        || die "cannot upload the payload"
+    say "sent to /tmp/nwr-install"
+fi
+
+# ---------------------------------------------------------------------------
+# 5. The unit side
+# ---------------------------------------------------------------------------
+
+banner "installing on the unit"
+
+unit_apply() {
+    case "$NWR_MODE" in
+        install)   run "sh /tmp/nwr-install/unit/apply.sh --features '$NWR_FEATURES'" ;;
+        status)    run "sh /tmp/nwr-install/unit/apply.sh --status" ;;
+        uninstall) run "sh /tmp/nwr-install/unit/apply.sh --uninstall" ;;
+    esac
+}
+
+if [ "$NWR_DRY" = 1 ]; then
+    say "dry run: the unit side would ${NWR_MODE} ${NWR_FEATURES:-nothing}"
+else
+    unit_apply || die "the unit side failed (see its output above)"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. What now
+# ---------------------------------------------------------------------------
+
+banner "done"
+if [ "$NWR_DRY" != 1 ]; then
+    run "sh /tmp/nwr-install/unit/apply.sh --status" || true
+fi
+
+case "$NWR_MODE" in
+    install)
+        say ""
+        say "The unit's own screens are patched, so their applications take the"
+        say "change when they start again: a reboot is the sure way."
+        say "After that: Connected Apps -> NacWave Reborn."
+        if [ "$NWR_REBOOT" = 1 ] && [ "$NWR_DRY" != 1 ]; then
+            say "rebooting ..."
+            run "sync; reboot" || true
+        fi
+        ;;
+esac
