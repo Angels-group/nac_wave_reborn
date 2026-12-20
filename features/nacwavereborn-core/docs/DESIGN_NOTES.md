@@ -205,6 +205,4 @@ not done: a row is enough until the tool has something else to say.
 
 Written from the head unit's own screens: their row, switch and
 secondary-screen definitions, the shape of their Connected Apps row and their
-button, and the interfaces they expose to QML. The idea of a tool-owned page in
-place of a stock entry, and the approach of putting something in place
-reversibly, comes from NAC UNCHAINED (https://github.com/Omelnyk55/nac_unchained).
+button, and the interfaces they expose to QML.

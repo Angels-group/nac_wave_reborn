@@ -6,14 +6,10 @@ cluster's native CAN display, and keeps a live copy of that data for a
 second consumer — without touching the cluster's own picture or the
 main-screen navigation in any way.
 
-This is one building block towards recreating the idea behind
-NAC UNCHAINED's cluster-map feature (mirroring a phone's own Android
-Auto / CarPlay map onto the instrument cluster), **as open source**,
-rather than a prebuilt binary tied to one exact firmware build.
-
-Getting a rooted NAC to try any of this on in the first place is itself
-thanks to [open-my-nac](https://github.com/ludwig-v/open-my-nac) — see
-the root `README.md`'s "Credits" section.
+This is one building block towards mirroring a phone's own Android Auto /
+CarPlay map onto the instrument cluster, **as open source**, rather than a
+prebuilt binary tied to one exact firmware build. Trying any of it needs a
+rooted NAC.
 
 ## Status: core implemented, NOT YET TESTED ON HARDWARE
 
@@ -53,11 +49,9 @@ specific constant or code path in `src/`.
 
 ## Why this exists
 
-The idea of mirroring navigation onto the instrument cluster belongs to
-[NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained) — it was the
-first to show this is possible on this platform at all. But its
-implementation is pinned to one exact firmware build: its author checks
-an MD5 of the exact library it patches into and refuses to run on
+Mirroring navigation onto the instrument cluster is possible on this platform,
+but the implementations that exist are pinned to one exact firmware build: they
+check an MD5 of the exact library they patch into and refuse to run on
 anything else, a sensible safeguard for a binary nobody else can rebuild.
 
 We compared the method names this component depends on across NAC Wave 2

@@ -191,7 +191,4 @@ storage by itself.
 Written from the head unit's own status bar screen definitions, its climate
 screen's own temperature control and the interfaces it exposes to QML (the
 temperature and time handlers, the climate service and its panel source, the
-climate API). The idea for the feature -- and the approach of putting something
-in place reversibly, with a backup and an uninstall -- comes from NAC UNCHAINED
-(https://github.com/Omelnyk55/nac_unchained), in particular its
-`03_True_Fullscreen` module.
+climate API).

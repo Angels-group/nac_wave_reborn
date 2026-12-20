@@ -43,13 +43,3 @@ entry. Album art on the head unit serves the main screen. See the design notes.
   track's metadata.
 - Confirmation of the export source identifier on a car.
 - Any hardware test.
-
-## Credits
-
-The idea for this feature comes from
-[NAC UNCHAINED](https://github.com/iharkh/nac_unchained), branch
-`cluster-modules-10-12` (its `10_CarPlay_Cluster_Info` and `12_CarPlay_Cover`
-modules), which does the same thing on NAC Wave 4 by patching bytes at fixed
-offsets in its programs. This feature is written from the intended behaviour
-and the interfaces the head unit documents about itself, not from those
-patches.

@@ -90,18 +90,3 @@ The bar itself is written. It has **not been put in place on a car** and has
   panel, the translation contexts and the climate API's module in the status
   bar's own context.
 - **Any hardware test.** Nothing here has been seen on a NAC.
-
-## Credits
-
-- [NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained) — its
-  `03_True_Fullscreen` module shows what can be put in place on this platform
-  and how to do it reversibly, and its cluster modules are what this tool's
-  other features follow.
-- [NAC UNCHAINED, `cluster-modules-10-12`
-  branch](https://github.com/iharkh/nac_unchained/tree/cluster-modules-10-12) —
-  the same project's cluster modules, which this tool's other features follow.
-- [open-my-nac](https://github.com/ludwig-v/open-my-nac) — how a unit gets
-  rooted in the first place, which every feature here assumes.
-- The bar itself is written from the head unit's own status bar screen
-  definitions, its climate screen's own temperature control and the interfaces
-  they expose to QML.

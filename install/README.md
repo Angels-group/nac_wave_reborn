@@ -1,9 +1,8 @@
 # Installing NacWave Reborn on a NAC
 
 The installation is run **on the computer**, over SSH, against a unit that is
-already reachable as root (a rooted NAC — see
-[open-my-nac](https://github.com/ludwig-v/open-my-nac) for how a unit gets
-there). Nothing is written on the unit until its firmware has been recognised.
+already reachable as root. Nothing is written on the unit until its firmware has
+been recognised.
 
 ```sh
 ./install.sh --host root@192.168.1.50                 # choose features, install

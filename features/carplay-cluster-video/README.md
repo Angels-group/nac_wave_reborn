@@ -6,8 +6,8 @@ CarPlay session for a *second* video stream and drawing it on the cluster
 display, instead of capturing or copying whatever happens to be on the
 main screen.
 
-This is the other half of recreating the idea behind NAC UNCHAINED's
-cluster-map feature, as open source. Its sibling component
+This is the other half of putting a phone's own map on the cluster, as open
+source. Its sibling component
 [`cluster-nav-mirror`](../cluster-nav-mirror/) handles the car's **native**
 turn-by-turn widget (the arrow, lanes, distance and ETA the cluster draws
 itself over CAN). This component handles the **rendered map image** the
@@ -104,10 +104,9 @@ point.
 
 These are design notes, not a working feature. See `docs/DESIGN_NOTES.md`.
 
-## Relationship to the original project
+## Provenance
 
-The idea of a phone-driven cluster map belongs to
-[NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained). This component
-is written from the intended behaviour and from open protocol
-documentation, not by reusing that project's binaries. See the root
-`README.md`'s "Credits" and "Relationship to NAC UNCHAINED" sections.
+A phone-driven cluster map is not a new idea. This component is written from the
+intended behaviour and from open protocol documentation, not by reusing anyone's
+binaries. The root `README.md` says where this project stands in relation to the
+ones it follows.

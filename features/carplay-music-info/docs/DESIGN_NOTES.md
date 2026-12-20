@@ -137,7 +137,5 @@ c++ -std=c++17 -Wall -Wextra -O2 \
 
 Written from the interfaces the head unit documents about itself: the export
 service's own descriptors and D-Bus activation files, and the exported method
-names of its libraries. The idea for this feature comes from NAC UNCHAINED's
-`cluster-modules-10-12` branch (https://github.com/iharkh/nac_unchained),
-which does the same thing on Wave 4 by patching bytes at fixed offsets; this
-feature is written from the intended behaviour instead.
+names of its libraries. The feature is written from the intended behaviour, not
+from any existing implementation's patches.

@@ -7,12 +7,11 @@ specific constant in the code.
 
 ## The idea behind this
 
-This component is inspired by [NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained)
-— the idea of mirroring navigation data from the main screen onto the
-instrument cluster belongs to that project's author. The implementation
-here is written independently, without reusing any of NAC UNCHAINED's own
-files: its own code structure, its own naming, its own design choices
-wherever the task allows more than one reasonable approach.
+This component is written from the idea of mirroring navigation data from the
+main screen onto the instrument cluster, independently: no files of any existing
+implementation are reused, and it has its own code structure, its own naming and
+its own design choices wherever the task allows more than one reasonable
+approach.
 
 The mechanism everything is built on is intercepting the methods of a
 proprietary class, `CNavExportDisplayProxy`, via `LD_PRELOAD`: this

@@ -269,9 +269,8 @@ They are put in place by the tool's installation, which:
 - keeps a backup of every stock file it touches, and reports its state.
 
 That approach — a marked insertion with a backup and an uninstall, rather than
-a replaced file — is taken from NAC UNCHAINED's `03_True_Fullscreen`
-module, which is also how a feature survives a firmware update: the stock files
-come back, and the marked block is applied again on top of the new ones.
+a replaced file — is also how a feature survives a firmware update: the stock
+files come back, and the marked block is applied again on top of the new ones.
 
 Nothing in a QML feature writes to the car's storage at runtime: what a switch
 changes lives in memory (see the core feature's design notes), and the

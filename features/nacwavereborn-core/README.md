@@ -80,18 +80,3 @@ have nothing to switch.*
   back arrow asking the host to hide it; whether that type is happy outside the
   screen framework is one of the car-side checks.
 - **Any hardware test.** Nothing here has been seen on a NAC.
-
-## Credits
-
-- [NAC UNCHAINED](https://github.com/Omelnyk55/nac_unchained) — the idea of a
-  tool-owned page in place of a stock entry, of a tool-owned service that
-  carries the state, and the reversible way of putting something in place on
-  this platform.
-- [NAC UNCHAINED, `cluster-modules-10-12`
-  branch](https://github.com/iharkh/nac_unchained/tree/cluster-modules-10-12) —
-  the same project's cluster modules, which this tool's other features follow.
-- [open-my-nac](https://github.com/ludwig-v/open-my-nac) — how a unit gets
-  rooted in the first place, which every feature here assumes.
-- The page itself is written from the head unit's own screens: their row,
-  switch and secondary-screen definitions, their service descriptors, and the
-  interfaces they expose to QML.
