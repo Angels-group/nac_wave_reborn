@@ -355,12 +355,35 @@ service are covered in [`features/startstop-disable/README.md`](features/startst
 and its design notes. It compiles for the target but **has never been run on
 hardware**; the car-side checks are listed in those design notes.
 
+## Building `comfort-warmup`'s watcher
+
+The Comfort warm-up watcher is a third program, built the same way: a pure-C
+decision module plus a GLib/GIO service, linking the same target glib/gio and
+reusing the core state module.
+
+```sh
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2 \
+  -c features/comfort-warmup/src/service/nwr_warmup_logic.c
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2 \
+  $(pkg-config --cflags gio-2.0) \
+  -c features/comfort-warmup/src/service/nwr_warmup_service.c
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -O2 -s <objects> \
+  -Larm_libs -lgio-2.0 -lgobject-2.0 -lglib-2.0 -o nwr_warmup_service
+```
+
+`install.sh` builds it only when `comfort-warmup` is chosen. The pure logic and
+the host-buildable service are covered in
+[`features/comfort-warmup/README.md`](features/comfort-warmup/README.md) and its
+design notes. It compiles for the target but **has never been run on hardware**;
+the signal ids, the coolant encoding and the climate commands are hypotheses for
+this firmware.
+
 ## Feature versions
 
 Every feature carries its own `VERSION` file in its directory — the core
-(`features/nacwavereborn-core/VERSION`), the status bar, the music feature and
-the Start-Stop watcher. The installer copies the one belonging to each feature
-it installs, with the feature's display name, into
+(`features/nacwavereborn-core/VERSION`), the status bar, the music feature, the
+Start-Stop watcher and the Comfort warm-up watcher. The installer copies the one
+belonging to each feature it installs, with the feature's display name, into
 `/opt/nac_wave/config/versions`; the core page's versions view reads that file.
 Nothing else has to know the numbers, so a feature can be versioned on its own
 without touching the core: bump its `VERSION`, and the next installation records

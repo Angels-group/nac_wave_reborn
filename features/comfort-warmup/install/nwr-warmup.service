@@ -1,0 +1,15 @@
+[Unit]
+Description=NacWave Reborn Comfort warm-up watcher
+ConditionPathExists=!/run/prohibit_service_start
+DefaultDependencies=no
+After=systemd-udevd.service nwr-core.service
+
+[Service]
+# /opt is mounted by the unit's own early start, possibly after this unit
+# starts, so wait for the program instead of checking it once.
+ExecStart=/bin/sh -c 'until test -x /opt/nac_wave/bin/nwr_warmup_service; do usleep 100000; done; exec /opt/nac_wave/bin/nwr_warmup_service'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=basic.target

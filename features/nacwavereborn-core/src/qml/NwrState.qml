@@ -8,8 +8,9 @@
 //   /var/volatile/nwr/<key>            the session state (memory only)
 //   /opt/nac_wave/config/<key>         the configured default
 //
-// The key is the feature's own -- "statusbar" for the CarPlay status bar and
-// "startstop" for Auto disable Start-Stop. The session state wins, the
+// The key is the feature's own -- "statusbar" for the CarPlay status bar,
+// "startstop" for Auto disable Start-Stop and "warmup" for Comfort warm-up.
+// The session state wins, the
 // configured default is what the installer leaves behind, and neither file
 // present means off. Nothing is ever written to the car's own storage at
 // runtime: the session state lives in memory, so a reboot returns every
@@ -71,6 +72,10 @@ Item {
         }
         if (key === "startstop") {
             service.sltSetStartStopDisableEnabled(value ? 1 : 0)
+            return true
+        }
+        if (key === "warmup") {
+            service.sltSetComfortWarmupEnabled(value ? 1 : 0)
             return true
         }
         console.log("nacwavereborn: no action for " + key)

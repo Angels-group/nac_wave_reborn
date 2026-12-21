@@ -91,6 +91,8 @@ SecondaryScreen {
                     rows.push({ key: "statusbar", label: "CarPlay new statusbar" })
                 } else if (name === "startstop-disable") {
                     rows.push({ key: "startstop", label: "Auto disable Start-Stop" })
+                } else if (name === "comfort-warmup") {
+                    rows.push({ key: "warmup", label: "Comfort warm-up" })
                 }
             }
         }

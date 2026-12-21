@@ -78,6 +78,10 @@ nwr_versions_write() {
         printf 'startstop-disable\tAuto disable Start-Stop\t%s\n' \
             "$(nwr_version_of startstop-disable)" >> "$file"
     fi
+    if have_feature comfort-warmup; then
+        printf 'comfort-warmup\tComfort warm-up\t%s\n' \
+            "$(nwr_version_of comfort-warmup)" >> "$file"
+    fi
     nwr_say "versions: $file"
 }
 
@@ -248,6 +252,61 @@ nwr_startstop_remove() {
 }
 
 # ---------------------------------------------------------------------------
+# The Comfort warm-up watcher
+# ---------------------------------------------------------------------------
+
+nwr_warmup_unit() { echo "$NWR_ROOT/etc/systemd/system/nwr-warmup.service"; }
+
+nwr_warmup_running() {
+    if systemctl is-active nwr-warmup.service >/dev/null 2>&1; then
+        return 0
+    fi
+    ps 2>/dev/null | grep -v grep | grep -q nwr_warmup_service && return 0
+    return 1
+}
+
+nwr_warmup_install() {
+    program=$NWR_BIN_DIR/nwr_warmup_service
+    unit_source=$NWR_PAYLOAD/service/nwr-warmup.service
+    if [ ! -f "$program" ] || [ ! -f "$unit_source" ]; then
+        nwr_say "the Comfort warm-up watcher was not built; the setting will have no effect"
+        nwr_warmup_remove
+        return 0
+    fi
+    chmod 755 "$program"
+
+    unit=$(nwr_warmup_unit)
+    mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
+    cp "$unit_source" "$unit"
+    ln -sf ../nwr-warmup.service "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-warmup.service"
+    nwr_say "Comfort warm-up watcher unit: $unit"
+
+    systemctl daemon-reload 2>/dev/null || true
+    if systemctl restart nwr-warmup.service 2>/dev/null; then
+        nwr_say "Comfort warm-up watcher started"
+    else
+        nwr_say "systemd did not start the watcher here; it will come up at the next boot,"
+        nwr_say "or start it by hand: /opt/nac_wave/bin/nwr_warmup_service &"
+    fi
+}
+
+nwr_warmup_remove() {
+    had=0
+    [ -f "$(nwr_warmup_unit)" ] && had=1
+    [ -f "$NWR_BIN_DIR/nwr_warmup_service" ] && had=1
+    systemctl stop nwr-warmup.service 2>/dev/null || true
+    systemctl disable nwr-warmup.service 2>/dev/null || true
+    rm -f "$(nwr_warmup_unit)"
+    rm -f "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-warmup.service"
+    rm -f "$NWR_BIN_DIR/nwr_warmup_service"
+    systemctl daemon-reload 2>/dev/null || true
+    if [ "$had" = 1 ]; then
+        nwr_say "Comfort warm-up watcher removed"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Status
 # ---------------------------------------------------------------------------
 
@@ -263,6 +322,9 @@ nwr_status() {
     fi
     if [ -f "$NWR_CONFIG_DIR/startstop" ]; then
         echo "startstop default: $(cat "$NWR_CONFIG_DIR/startstop")"
+    fi
+    if [ -f "$NWR_CONFIG_DIR/warmup" ]; then
+        echo "warmup default: $(cat "$NWR_CONFIG_DIR/warmup")"
     fi
     if [ -f "$NWR_CONFIG_DIR/versions" ]; then
         tab=$(printf '\t')
@@ -299,6 +361,16 @@ nwr_status() {
     else
         echo "startstop service: not installed"
     fi
+    if [ -f "$NWR_BIN_DIR/nwr_warmup_service" ]; then
+        echo "warmup service: installed"
+        if nwr_warmup_running; then
+            echo "warmup service: running"
+        else
+            echo "warmup service: not running"
+        fi
+    else
+        echo "warmup service: not installed"
+    fi
     echo "files: $NWR_BASE"
     echo "backups: $NWR_BACKUP_DIR"
 }
@@ -317,9 +389,12 @@ if [ "$NWR_MODE" = uninstall ]; then
     nwr_unpatch "$(nwr_internet_file)"
     nwr_icons_remove
     nwr_startstop_remove
-    rm -f "$NWR_SESSION_DIR/statusbar" "$NWR_SESSION_DIR/startstop"
+    nwr_warmup_remove
+    rm -f "$NWR_SESSION_DIR/statusbar" "$NWR_SESSION_DIR/startstop" \
+          "$NWR_SESSION_DIR/warmup"
     rm -f "$NWR_CONFIG_DIR/features" "$NWR_CONFIG_DIR/statusbar" \
-          "$NWR_CONFIG_DIR/startstop" "$NWR_CONFIG_DIR/versions" \
+          "$NWR_CONFIG_DIR/startstop" "$NWR_CONFIG_DIR/warmup" \
+          "$NWR_CONFIG_DIR/versions" \
           "$NWR_BASE/version" "$NWR_LIB_DIR/carplay_music_info.so"
     nwr_service_remove
     nwr_rm_dir "$(nwr_internet_qml_dir)"
@@ -399,6 +474,22 @@ else
     nwr_startstop_remove
 fi
 
+# --- Comfort warm-up --------------------------------------------------------
+
+if have_feature comfort-warmup; then
+    nwr_say "feature: Comfort warm-up"
+    if [ -f "$NWR_PAYLOAD/service/nwr_warmup_service" ]; then
+        nwr_copy "$NWR_PAYLOAD/service/nwr_warmup_service" "$NWR_BIN_DIR/nwr_warmup_service"
+        nwr_warmup_install
+    else
+        nwr_say "the Comfort warm-up watcher was not built"
+        nwr_warmup_remove
+    fi
+else
+    nwr_say "feature: Comfort warm-up was not chosen"
+    nwr_warmup_remove
+fi
+
 # --- the CarPlay music feature ---------------------------------------------
 
 if have_feature carplay-music-info; then
@@ -420,6 +511,11 @@ if have_feature startstop-disable; then
     echo "startstop=1" > "$NWR_CONFIG_DIR/startstop"
 else
     echo "startstop=0" > "$NWR_CONFIG_DIR/startstop"
+fi
+if have_feature comfort-warmup; then
+    echo "warmup=1" > "$NWR_CONFIG_DIR/warmup"
+else
+    echo "warmup=0" > "$NWR_CONFIG_DIR/warmup"
 fi
 
 nwr_versions_write

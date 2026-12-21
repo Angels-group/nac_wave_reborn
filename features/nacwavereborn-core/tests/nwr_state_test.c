@@ -64,6 +64,17 @@ int main(void) {
               strcmp(NWR_STATE_STARTSTOP_DEFAULT_PATH,
                      "/opt/nac_wave/config/startstop") == 0,
           "the Start-Stop state has its own pair of files");
+    check(nwr_state_format("warmup", true, line, sizeof(line)) ==
+              strlen("warmup=1") && strcmp(line, "warmup=1") == 0,
+          "format writes warmup=1");
+    check(nwr_state_format("warmup", false, line, sizeof(line)) ==
+              strlen("warmup=0") && strcmp(line, "warmup=0") == 0,
+          "format writes warmup=0");
+    check(strcmp(NWR_STATE_WARMUP_SESSION_PATH,
+                 "/var/volatile/nwr/warmup") == 0 &&
+              strcmp(NWR_STATE_WARMUP_DEFAULT_PATH,
+                     "/opt/nac_wave/config/warmup") == 0,
+          "the Comfort warm-up state has its own pair of files");
 
     /* Parsing. */
     bool found = true;
@@ -101,6 +112,14 @@ int main(void) {
     check(nwr_state_parse("statusbar=1\n", 12, "startstop", &found) == false &&
               found == false,
           "the two settings do not answer for each other");
+    found = true;
+    check(nwr_state_parse("warmup=1\n", 9, "warmup", &found) == true &&
+              found == true,
+          "parse reads warmup=1");
+    found = true;
+    check(nwr_state_parse("startstop=1\n", 12, "warmup", &found) == false &&
+              found == false,
+          "the Comfort warm-up setting is distinct from the others");
 
     /* A missing file answers nothing; a written one answers. */
     found = true;
@@ -154,11 +173,33 @@ int main(void) {
               false && found == false,
           "the Start-Stop files do not answer for the status bar");
 
+    /* And the same for the Comfort warm-up setting. */
+    char wp_session[512];
+    char wp_configured[512];
+    snprintf(wp_session, sizeof(wp_session), "%s/session/warmup", directory);
+    snprintf(wp_configured, sizeof(wp_configured), "%s/config/warmup",
+             directory);
+    check(nwr_state_write_file(wp_configured, "warmup", true) == 0,
+          "the Comfort warm-up configured default is written");
+    check(nwr_state_read(wp_session, wp_configured, "warmup", &found) == true &&
+              found == true,
+          "the Comfort warm-up default answers when no session file exists");
+    check(nwr_state_write_file(wp_session, "warmup", false) == 0,
+          "the Comfort warm-up session state is written");
+    check(nwr_state_read(wp_session, wp_configured, "warmup", &found) == false &&
+              found == true,
+          "the Comfort warm-up session state wins over its default");
+    check(nwr_state_read(wp_session, wp_configured, "startstop", &found) ==
+              false && found == false,
+          "the Comfort warm-up files do not answer for Start-Stop");
+
     printf("%d checks, %d failed\n", checks, failures);
 
     /* Leave nothing behind. */
     remove(st_session);
     remove(st_configured);
+    remove(wp_session);
+    remove(wp_configured);
     remove(session);
     remove(configured);
     rmdir(directory);

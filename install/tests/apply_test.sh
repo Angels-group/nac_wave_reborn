@@ -120,6 +120,7 @@ printf '9.9.9-test\n' > "$payload/versions/nacwavereborn-core"
 printf '1.2.3\n' > "$payload/versions/carplay-status-bar"
 printf '4.5.6\n' > "$payload/versions/carplay-music-info"
 printf '7.8.9\n' > "$payload/versions/startstop-disable"
+printf '3.3.3\n' > "$payload/versions/comfort-warmup"
 printf '// NwrState fixture\n' > "$payload/qml/NwrState.qml"
 printf '// CarPlayStatusBar fixture\n' > "$payload/qml/CarPlayStatusBar.qml"
 printf '// TemperatureControl fixture\n' > "$payload/qml/TemperatureControl.qml"
@@ -135,9 +136,12 @@ printf '%s\n' '// >>> NWR test statusbar' '// statusbar block' \
     '// <<< NWR test statusbar' > "$payload/blocks/statusbar.block.qml"
 printf 'core binary fixture\n' > "$payload/service/nwr_core_service"
 printf 'startstop binary fixture\n' > "$payload/service/nwr_startstop_service"
+printf 'warmup binary fixture\n' > "$payload/service/nwr_warmup_service"
 printf '<SFW/>\n' > "$payload/service/NacWaveRebornService.xml"
 printf '%s\n' '[Unit]' 'Description=NacWave Reborn test watcher' \
     > "$payload/service/nwr-startstop.service"
+printf '%s\n' '[Unit]' 'Description=NacWave Reborn test warmup watcher' \
+    > "$payload/service/nwr-warmup.service"
 
 # --- the test environment --------------------------------------------------
 
@@ -156,9 +160,9 @@ run_apply() {
     sh "$APPLY" "$@"
 }
 
-# --- 1. install both switch features --------------------------------------
+# --- 1. install the switch features ---------------------------------------
 
-run_apply --features "carplay-status-bar startstop-disable"
+run_apply --features "carplay-status-bar startstop-disable comfort-warmup"
 
 expect_file "$base/version" "the version is installed"
 check "$( [ "$(cat "$base/version")" = '9.9.9-test' ] && echo 1 || echo 0 )" \
@@ -168,10 +172,14 @@ expect_line "$base/config/features" "carplay-status-bar" \
     "the status bar is in the installed features list"
 expect_contains "$base/config/features" "^startstop-disable$" \
     "Auto disable Start-Stop is in the installed features list"
+expect_contains "$base/config/features" "^comfort-warmup$" \
+    "Comfort warm-up is in the installed features list"
 check "$( [ "$(cat "$base/config/statusbar")" = 'statusbar=1' ] && echo 1 || echo 0 )" \
     "the status bar configured default is 1"
 check "$( [ "$(cat "$base/config/startstop")" = 'startstop=1' ] && echo 1 || echo 0 )" \
     "the Start-Stop configured default is 1"
+check "$( [ "$(cat "$base/config/warmup")" = 'warmup=1' ] && echo 1 || echo 0 )" \
+    "the Comfort warm-up configured default is 1"
 expect_file "$base/config/versions" "the versions file is written"
 expect_line "$base/config/versions" "$(printf 'nwr-core\tNWR Core\t9.9.9-test')" \
     "the versions file lists the core"
@@ -179,6 +187,8 @@ expect_line "$base/config/versions" "$(printf 'carplay-status-bar\tCarPlay statu
     "the versions file lists the status bar with its version"
 expect_line "$base/config/versions" "$(printf 'startstop-disable\tAuto disable Start-Stop\t7.8.9')" \
     "the versions file lists the Start-Stop watcher with its version"
+expect_line "$base/config/versions" "$(printf 'comfort-warmup\tComfort warm-up\t3.3.3')" \
+    "the versions file lists the Comfort warm-up watcher with its version"
 expect_no_contains "$base/config/versions" "carplay-music-info" \
     "a feature that is not installed is not in the versions file"
 check "$( [ -x "$base/bin/nwr_core_service" ] && echo 1 || echo 0 )" \
@@ -187,6 +197,13 @@ check "$( [ -x "$base/bin/nwr_startstop_service" ] && echo 1 || echo 0 )" \
     "the Start-Stop watcher binary is installed executable"
 expect_file "$base/bin/nwr_core_service" "the core service binary exists"
 expect_file "$base/bin/nwr_startstop_service" "the watcher binary exists"
+check "$( [ -x "$base/bin/nwr_warmup_service" ] && echo 1 || echo 0 )" \
+    "the Comfort warm-up binary is installed executable"
+expect_file "$base/bin/nwr_warmup_service" "the warmup binary exists"
+expect_file "$units/nwr-warmup.service" "the warmup unit is written"
+if [ -L "$wants/nwr-warmup.service" ]; then check 1 "the warmup unit is linked"; else check 0 "the warmup unit is linked"; fi
+expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "restart nwr-warmup.service" \
+    "the warmup watcher is started or restarted"
 expect_file "$units/nwr-core.service" "the core service unit is written"
 expect_file "$units/nwr-startstop.service" "the watcher unit is written"
 if [ -L "$wants/nwr-core.service" ]; then check 1 "the core unit is linked"; else check 0 "the core unit is linked"; fi
@@ -227,12 +244,18 @@ check "$(printf '%s\n' "$status" | grep -qxF 'version: CarPlay status bar 1.2.3'
     "--status reports the status bar version"
 check "$(printf '%s\n' "$status" | grep -qxF 'version: Auto disable Start-Stop 7.8.9' && echo 1 || echo 0)" \
     "--status reports the Start-Stop version"
+check "$(printf '%s\n' "$status" | grep -qx 'warmup default: warmup=1' && echo 1 || echo 0)" \
+    "--status reports the Comfort warm-up default"
+check "$(printf '%s\n' "$status" | grep -qx 'warmup service: installed' && echo 1 || echo 0)" \
+    "--status reports the warmup watcher installed"
+check "$(printf '%s\n' "$status" | grep -qxF 'version: Comfort warm-up 3.3.3' && echo 1 || echo 0)" \
+    "--status reports the Comfort warm-up version"
 
 # --- 2. idempotence --------------------------------------------------------
 
 before_statusbar=$(cat "$statusbar_stock")
 before_internet=$(cat "$internet_stock")
-run_apply --features "carplay-status-bar startstop-disable"
+run_apply --features "carplay-status-bar startstop-disable comfort-warmup"
 check "$( [ "$(cat "$statusbar_stock")" = "$before_statusbar" ] && echo 1 || echo 0 )" \
     "a second install leaves the status bar screen byte for byte"
 check "$( [ "$(cat "$internet_stock")" = "$before_internet" ] && echo 1 || echo 0 )" \
@@ -244,7 +267,7 @@ check "$( [ "$(grep -c '>>> NWR test entry' "$internet_stock")" = 1 ] && echo 1 
 
 # --- 3. deselect startstop-disable -----------------------------------------
 
-run_apply --features "carplay-status-bar"
+run_apply --features "carplay-status-bar comfort-warmup"
 expect_no_line "$base/config/features" "startstop-disable" \
     "deselecting Start-Stop removes it from the installed list"
 check "$( [ "$(cat "$base/config/startstop")" = 'startstop=0' ] && echo 1 || echo 0 )" \
@@ -262,6 +285,28 @@ expect_no_contains "$base/config/versions" "startstop-disable" \
 expect_file "$base/bin/nwr_core_service" "the core binary remains installed"
 expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "stop nwr-startstop.service" \
     "deselecting Start-Stop stops the watcher"
+expect_file "$base/bin/nwr_warmup_service" \
+    "the Comfort warm-up watcher stays when only Start-Stop is deselected"
+check "$( [ "$(cat "$base/config/warmup")" = 'warmup=1' ] && echo 1 || echo 0 )" \
+    "the Comfort warm-up default stays 1"
+
+# --- 3b. deselect comfort-warmup -------------------------------------------
+
+run_apply --features "carplay-status-bar"
+expect_no_line "$base/config/features" "comfort-warmup" \
+    "deselecting Comfort warm-up removes it from the installed list"
+check "$( [ "$(cat "$base/config/warmup")" = 'warmup=0' ] && echo 1 || echo 0 )" \
+    "deselecting Comfort warm-up sets its configured default to 0"
+expect_absent "$base/bin/nwr_warmup_service" \
+    "deselecting Comfort warm-up removes its binary"
+expect_absent "$units/nwr-warmup.service" \
+    "deselecting Comfort warm-up removes its unit"
+expect_absent "$wants/nwr-warmup.service" \
+    "deselecting Comfort warm-up removes its boot link"
+expect_no_contains "$base/config/versions" "comfort-warmup" \
+    "deselecting Comfort warm-up drops it from the versions file"
+expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "stop nwr-warmup.service" \
+    "deselecting Comfort warm-up stops the watcher"
 
 # --- 4. deselect the status bar, keep Start-Stop ---------------------------
 
@@ -302,13 +347,17 @@ check "$( [ "$(cat "$internet_stock")" = "$(cat "$tmp/original/internet.qml")" ]
     "uninstall restores the Internet screen byte for byte"
 expect_absent "$base/bin/nwr_core_service" "uninstall removes the core binary"
 expect_absent "$base/bin/nwr_startstop_service" "uninstall removes the watcher binary"
+expect_absent "$base/bin/nwr_warmup_service" "uninstall removes the warmup binary"
 expect_absent "$units/nwr-core.service" "uninstall removes the core unit"
 expect_absent "$units/nwr-startstop.service" "uninstall removes the watcher unit"
+expect_absent "$units/nwr-warmup.service" "uninstall removes the warmup unit"
 expect_absent "$wants/nwr-core.service" "uninstall removes the core boot link"
 expect_absent "$wants/nwr-startstop.service" "uninstall removes the watcher boot link"
+expect_absent "$wants/nwr-warmup.service" "uninstall removes the warmup boot link"
 expect_absent "$root/usr/share/ovip/AppFwk/NacWaveRebornService.xml" \
     "uninstall removes the core descriptor"
 expect_absent "$base/config/startstop" "uninstall removes the Start-Stop configured default"
+expect_absent "$base/config/warmup" "uninstall removes the Comfort warm-up configured default"
 expect_absent "$base/config/statusbar" "uninstall removes the status bar configured default"
 expect_absent "$base/config/features" "uninstall removes the installed features list"
 expect_absent "$base/config/versions" "uninstall removes the versions file"
@@ -324,6 +373,8 @@ check "$( [ -d "$base/backup" ] && echo 1 || echo 0 )" \
 status=$(run_apply --status)
 check "$(printf '%s\n' "$status" | grep -qx 'startstop service: not installed' && echo 1 || echo 0)" \
     "--status after uninstall reports no watcher"
+check "$(printf '%s\n' "$status" | grep -qx 'warmup service: not installed' && echo 1 || echo 0)" \
+    "--status after uninstall reports no warmup watcher"
 check "$(printf '%s\n' "$status" | grep -q '^version:' && echo 0 || echo 1)" \
     "--status after uninstall reports no versions"
 check "$(printf '%s\n' "$status" | grep -qx 'core service: installed' && echo 0 || echo 1)" \

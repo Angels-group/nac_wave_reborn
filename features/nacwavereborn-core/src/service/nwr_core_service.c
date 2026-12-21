@@ -75,6 +75,16 @@ static const char kIntrospectionXml[] =
     "      <arg type='b'/>"
     "    </signal>"
     "    <property name='startStopDisableEnabled' type='b' access='read'/>"
+    "    <method name='getComfortWarmupEnabled'>"
+    "      <arg type='b' direction='out'/>"
+    "    </method>"
+    "    <method name='sltSetComfortWarmupEnabled'>"
+    "      <arg type='i' direction='in'/>"
+    "    </method>"
+    "    <signal name='SgnComfortWarmupEnabledChanged'>"
+    "      <arg type='b'/>"
+    "    </signal>"
+    "    <property name='comfortWarmupEnabled' type='b' access='read'/>"
     "  </interface>"
     "</node>";
 
@@ -95,6 +105,9 @@ static Setting g_settings[] = {
     {NWR_STATE_KEY_STARTSTOP, "getStartStopDisableEnabled",
      "sltSetStartStopDisableEnabled", "SgnStartStopDisableEnabledChanged",
      "startStopDisableEnabled", false, NULL, NULL},
+    {NWR_STATE_KEY_WARMUP, "getComfortWarmupEnabled",
+     "sltSetComfortWarmupEnabled", "SgnComfortWarmupEnabledChanged",
+     "comfortWarmupEnabled", false, NULL, NULL},
 };
 
 #define SETTING_COUNT (sizeof(g_settings) / sizeof(g_settings[0]))
@@ -236,10 +249,11 @@ static void on_bus_acquired(GDBusConnection *connection, const gchar *name,
     g_connection = connection;
     register_object(connection, kObjectPath);
     register_object(connection, kSecondaryObjectPath);
-    g_message("nacwavereborn core service on the bus, statusbar %s, "
-              "startstop-disable %s",
-              g_settings[0].enabled ? "enabled" : "disabled",
-              g_settings[1].enabled ? "enabled" : "disabled");
+    for (size_t i = 0; i < SETTING_COUNT; ++i) {
+        g_message("nacwavereborn core service on the bus, %s %s",
+                  g_settings[i].key,
+                  g_settings[i].enabled ? "enabled" : "disabled");
+    }
 }
 
 static void on_name_lost(GDBusConnection *connection, const gchar *name,

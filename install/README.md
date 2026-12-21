@@ -40,14 +40,16 @@ of as a firmware that does not match.
 2. **Choose the features.** The core is always installed: it is the tool's page
    and the state behind the switches, and without it nothing else works. The
    choosable features are `carplay-status-bar`, `startstop-disable` (Auto
-   disable Start-Stop) and `carplay-music-info`; they start from *all switched
-   on*; toggling is by number.
+   disable Start-Stop), `comfort-warmup` (Comfort warm-up) and
+   `carplay-music-info`; they start from *all switched on*; toggling is by
+   number.
 3. **Build what the target needs.** First the tools above are checked and, if
    needed, installed; then the core service is always cross-compiled with the
    toolchain in `BUILDING.md` (`zig`, targeting `arm-linux-gnueabi.2.11` /
-   `cortex_a9`), because the core owns the page and both settings regardless of
-   which features are chosen. Choosing `startstop-disable` builds the Start-Stop
-   watcher as well, and choosing `carplay-music-info` builds its library. The
+   `cortex_a9`), because the core owns the page and every setting regardless of
+   which features are chosen. Choosing `startstop-disable` builds the
+   Start-Stop watcher as well, choosing `comfort-warmup` builds the Comfort
+   warm-up watcher, and choosing `carplay-music-info` builds its library. The
    linker needs the unit's own glib and gio, so they are copied from the unit
    once and kept in `build/` (not committed).
 4. **Send the payload** to the unit's `/tmp/nwr-install`.
@@ -72,12 +74,14 @@ test below checks exactly that). A copy of every file touched is kept in
 | `INTERNET_0006SkinLogic.qml` | the Connected Apps screen: our page over it, and our entry in the row in the place of MirrorLink's button |
 | the ambiance asset sets | the entry's icon, in the three states the theme resolves from its base name |
 | `/usr/share/ovip/AppFwk/NacWaveRebornService.xml` | the descriptor that lets the platform's own service client find our core service |
-| the root filesystem's partition | `etc/systemd/system/nwr-core.service`, `etc/systemd/system/nwr-startstop.service` (when that feature is installed) and their `basic.target.wants` links |
+| the root filesystem's partition | `etc/systemd/system/nwr-core.service`, `etc/systemd/system/nwr-startstop.service` and `etc/systemd/system/nwr-warmup.service` (the last two when their features are installed) and their `basic.target.wants` links |
 | `/opt/nac_wave/config/features` | what is installed (one name per line) — the page shows a row only for what is in here |
 | `/opt/nac_wave/config/statusbar` | the configured default, `statusbar=1` or `statusbar=0` — what a feature falls back to before it is switched |
 | `/opt/nac_wave/config/startstop` | the configured default for Auto disable Start-Stop, `startstop=1` or `startstop=0` |
+| `/opt/nac_wave/config/warmup` | the configured default for Comfort warm-up, `warmup=1` or `warmup=0` |
 | `/opt/nac_wave/config/versions` | the versions the page's versions view shows: the core first, then each installed feature, one `key`/`name`/`version` line each, built from the features' own `VERSION` files |
 | `/opt/nac_wave/bin/nwr_startstop_service` | the Auto disable Start-Stop watcher, present only when that feature was chosen |
+| `/opt/nac_wave/bin/nwr_warmup_service` | the Comfort warm-up watcher, present only when that feature was chosen |
 
 The installation is **idempotent**: running it again refreshes the files and
 leaves the marks where they are. A block is inserted when its own first line is
@@ -91,13 +95,14 @@ The page reads `/opt/nac_wave/config/features` and shows a row **only for a
 feature that is installed and has something to switch**. Installing
 `carplay-music-info` therefore adds no row: that feature has no switch of its
 own — it is a library that feeds the cluster. The two rows that can appear are
-`CarPlay new statusbar` (for `carplay-status-bar`) and `Auto disable Start-Stop`
-(for `startstop-disable`), followed by the version row, whose information mark
-opens the versions view. A feature that is not installed adds no row either, so a
-unit where neither switch feature was chosen has a page with just the version row
-on it instead of switches that would do nothing. Installed features start with
-their switch on; the switch changes the session state and a reboot returns to the
-configured default.
+`CarPlay new statusbar` (for `carplay-status-bar`), `Auto disable Start-Stop`
+(for `startstop-disable`) and `Comfort warm-up` (for `comfort-warmup`),
+followed by the version row, whose information mark opens the versions view. A
+feature that is not installed adds no row either, so a unit where none of the
+switch features was chosen has a page with just the version row on it instead of
+switches that would do nothing. Installed features start with their switch on;
+the switch changes the session state and a reboot returns to the configured
+default.
 
 Each feature carries a `VERSION` file in its source directory; the installation
 copies the ones it installs, with their display names, into
@@ -137,14 +142,23 @@ they matter:
    `features/startstop-disable/docs/DESIGN_NOTES.md`. Turning the switch off
    stops the watcher from acting; removing the feature removes its unit and
    binary.
-4. **Our components loading from beside the stock screens.** The blocks load
+4. **The Comfort warm-up watcher.** Same sensor path as the Start-Stop watcher,
+   plus its own unknowns: what `SIG_ID_TEAU` delivers and whether the `− 40`
+   coolant offset holds (`--probe` and, if available, an OBD-II PID `0x05`
+   cross-read settle it), whether `SIG_ID_DMD_PUSH_OFF` / `SIG_ID_DMD_ENTREE_AIR`
+   / `SIG_ID_DMD_AUTO` are momentary presses or levels and whether the car
+   accepts them, the climate service's object path for the state reads, the
+   cabin setpoint encoding, and how the car's own AQS / anti-fogging behaviour
+   coexists with it. The full list is in
+   `features/comfort-warmup/docs/DESIGN_NOTES.md`.
+5. **Our components loading from beside the stock screens.** The blocks load
    them by a sibling path (`nwr/…`), which is the safest thing the engine
    accepts, but it has not been seen on a unit.
-5. **The page shown as an overlay.** It is a secondary screen shown over the
+6. **The page shown as an overlay.** It is a secondary screen shown over the
    screen that opened it, with its own back arrow asking the host to hide it.
    If that type misbehaves outside the screen framework, registering it as a
    screen of the application that opened it is the way out.
-6. **The rows' geometry and the versions view.** MirrorLink is switched off
+7. **The rows' geometry and the versions view.** MirrorLink is switched off
    imperatively by our block, so the row keeps four visible slots and the
    neighbouring buttons do not move; with three rows on the page, check both
    switches and that the version row's information mark is where it should be and
@@ -160,6 +174,9 @@ cc -std=c11 -Wall -Wextra -O2 features/nacwavereborn-core/src/service/nwr_state.
 cc -std=c11 -Wall -Wextra -O2 features/startstop-disable/src/service/nwr_startstop_logic.c \
    features/startstop-disable/tests/nwr_startstop_logic_test.c \
    -o /tmp/nwr_startstop_logic_test && /tmp/nwr_startstop_logic_test
+cc -std=c11 -Wall -Wextra -O2 features/comfort-warmup/src/service/nwr_warmup_logic.c \
+   features/comfort-warmup/tests/nwr_warmup_logic_test.c \
+   -o /tmp/nwr_warmup_logic_test && /tmp/nwr_warmup_logic_test
 ```
 
 `patch_test.sh` builds a tree of its own (no unit, nothing from the unit), runs
@@ -173,7 +190,10 @@ deselecting each feature, `--status`, and `--uninstall` (including the watcher
 unit, binary, configured default and session state). The state test covers
 both settings' files, and the Start-Stop logic test covers startup grace,
 pulses, feedback, bounded retries, backoff, unknown status and turning the
-setting off mid-pulse. They pass on a host; none of this is a vehicle test.
+setting off mid-pulse, and the Comfort warm-up logic test covers the cold-start
+engagement, the recirculation gap, the warm hand-back to AUTO, the driver-override
+back-off and the fail-safe on unknown data. They pass on a host; none of this is a
+vehicle test.
 
 ## Undoing it
 
@@ -182,8 +202,8 @@ setting off mid-pulse. They pass on a host; none of this is a vehicle test.
 ```
 
 That takes our blocks out of the two stock screens, removes our components, the
-entry's icon, the services (core and Start-Stop watcher), their descriptors and
-boot files, the installed version and library, the installed features list, the
-versions file, and both configured defaults and session-state files, and leaves
-the backups in place. Uninstalling on the unit itself is the same script:
-`sh /tmp/nwr-install/unit/apply.sh --uninstall`.
+entry's icon, the services (core, Start-Stop watcher and Comfort warm-up
+watcher), their descriptors and boot files, the installed version and library,
+the installed features list, the versions file, and all configured defaults and
+session-state files, and leaves the backups in place. Uninstalling on the unit
+itself is the same script: `sh /tmp/nwr-install/unit/apply.sh --uninstall`.

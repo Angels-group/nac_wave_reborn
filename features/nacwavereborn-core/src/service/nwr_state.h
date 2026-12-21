@@ -9,8 +9,9 @@
  *   /var/volatile/nwr/<key>          the session state (memory only)
  *   /opt/nac_wave/config/<key>       the configured default
  *
- * For example, the CarPlay status bar uses key "statusbar" and the Start-Stop
- * auto-disable setting uses key "startstop".
+ * For example, the CarPlay status bar uses key "statusbar", the Start-Stop
+ * auto-disable setting uses key "startstop", and the Comfort warm-up setting
+ * uses key "warmup".
  *
  * The session state wins, the configured default is the fallback, and neither
  * file present means off. Nothing here touches the car's own storage: the
@@ -38,14 +39,19 @@
 /* The keys used by the tool's features. */
 #define NWR_STATE_KEY_STATUSBAR "statusbar"
 #define NWR_STATE_KEY_STARTSTOP "startstop"
+#define NWR_STATE_KEY_WARMUP "warmup"
 
-/* Ready-made paths for the two features that have switches. */
+/* Ready-made paths for the features that have switches. */
 #define NWR_STATE_SESSION_PATH NWR_STATE_SESSION_DIR "/" NWR_STATE_KEY_STATUSBAR
 #define NWR_STATE_DEFAULT_PATH NWR_STATE_DEFAULT_DIR "/" NWR_STATE_KEY_STATUSBAR
 #define NWR_STATE_STARTSTOP_SESSION_PATH \
     NWR_STATE_SESSION_DIR "/" NWR_STATE_KEY_STARTSTOP
 #define NWR_STATE_STARTSTOP_DEFAULT_PATH \
     NWR_STATE_DEFAULT_DIR "/" NWR_STATE_KEY_STARTSTOP
+#define NWR_STATE_WARMUP_SESSION_PATH \
+    NWR_STATE_SESSION_DIR "/" NWR_STATE_KEY_WARMUP
+#define NWR_STATE_WARMUP_DEFAULT_PATH \
+    NWR_STATE_DEFAULT_DIR "/" NWR_STATE_KEY_WARMUP
 
 /* Kept as the CarPlay status bar's key for the original callers and tests. */
 #define NWR_STATE_KEY NWR_STATE_KEY_STATUSBAR

@@ -62,7 +62,7 @@ NWR_REBOOT=0
 NWR_DRY=0
 
 CORE=core
-KNOWN_FEATURES="carplay-status-bar startstop-disable carplay-music-info"
+KNOWN_FEATURES="carplay-status-bar startstop-disable comfort-warmup carplay-music-info"
 
 say() { echo "[NWR] $*"; }
 die() { echo "[NWR] ERROR: $*" >&2; exit 1; }
@@ -192,6 +192,7 @@ feature_title() {
     case "$1" in
         carplay-status-bar) echo "our status bar on the CarPlay screen (climate controls, clock)" ;;
         startstop-disable) echo "Auto disable Start-Stop whenever the car re-enables it" ;;
+        comfort-warmup) echo "Comfort warm-up: keep the cabin from blowing cold air while the engine warms" ;;
         carplay-music-info) echo "the track title/album/artist on the cluster  [library only: nothing calls it yet]" ;;
         *) echo "$1" ;;
     esac
@@ -270,6 +271,13 @@ mkdir -p "$BUILD_DIR"
 need_startstop() {
     for f in $NWR_FEATURES; do
         [ "$f" = startstop-disable ] && return 0
+    done
+    return 1
+}
+
+need_warmup() {
+    for f in $NWR_FEATURES; do
+        [ "$f" = comfort-warmup ] && return 0
     done
     return 1
 }
@@ -399,6 +407,22 @@ else
         say "built $BUILD_DIR/nwr_startstop_service"
     fi
 
+    if need_warmup; then
+        say "building the Comfort warm-up watcher ..."
+        # shellcheck disable=SC2086
+        zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/comfort-warmup/src/service/nwr_warmup_logic.c" \
+            -o "$BUILD_DIR/nwr_warmup_logic.o"
+        # shellcheck disable=SC2086
+        zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/comfort-warmup/src/service/nwr_warmup_service.c" \
+            -o "$BUILD_DIR/nwr_warmup_service.o"
+        zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -O2 -s \
+            "$BUILD_DIR/nwr_state.o" "$BUILD_DIR/nwr_warmup_logic.o" \
+            "$BUILD_DIR/nwr_warmup_service.o" \
+            -L"$LIBS" -lgio-2.0 -lgobject-2.0 -lglib-2.0 \
+            -o "$BUILD_DIR/nwr_warmup_service"
+        say "built $BUILD_DIR/nwr_warmup_service"
+    fi
+
     if need_music_info; then
         say "building the CarPlay music feature ..."
         # shellcheck disable=SC2086
@@ -442,17 +466,22 @@ pack() {
     cp "$HERE"/features/carplay-status-bar/VERSION "$STAGE/versions/carplay-status-bar"
     cp "$HERE"/features/carplay-music-info/VERSION "$STAGE/versions/carplay-music-info"
     cp "$HERE"/features/startstop-disable/VERSION "$STAGE/versions/startstop-disable"
+    cp "$HERE"/features/comfort-warmup/VERSION "$STAGE/versions/comfort-warmup"
     cp "$HERE"/features/carplay-status-bar/install/statusbar.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/page-overlay.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/entry.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/src/service/NacWaveRebornService.xml "$STAGE/service/"
     cp "$HERE"/features/startstop-disable/install/nwr-startstop.service "$STAGE/service/"
+    cp "$HERE"/features/comfort-warmup/install/nwr-warmup.service "$STAGE/service/"
 
     if [ -f "$BUILD_DIR/nwr_core_service" ]; then
         cp "$BUILD_DIR/nwr_core_service" "$STAGE/service/"
     fi
     if need_startstop && [ -f "$BUILD_DIR/nwr_startstop_service" ]; then
         cp "$BUILD_DIR/nwr_startstop_service" "$STAGE/service/"
+    fi
+    if need_warmup && [ -f "$BUILD_DIR/nwr_warmup_service" ]; then
+        cp "$BUILD_DIR/nwr_warmup_service" "$STAGE/service/"
     fi
     if [ -f "$BUILD_DIR/carplay_music_info.so" ]; then
         cp "$BUILD_DIR/carplay_music_info.so" "$STAGE/lib-carplay_music_info.so"

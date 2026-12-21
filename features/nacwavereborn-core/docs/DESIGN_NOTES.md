@@ -4,11 +4,12 @@
 
 The tool's own page: a row per installed feature that has something to switch,
 plus the version. The CarPlay status bar
-([`carplay-status-bar`](../carplay-status-bar/)) is the first row and Auto
-disable Start-Stop ([`startstop-disable`](../startstop-disable/)) is the
-second; everything the tool gains later goes here too. This core feature owns
-both settings, rows and switches; `startstop-disable` owns the watcher that
-acts on the second one.
+([`carplay-status-bar`](../carplay-status-bar/)) is the first row, Auto
+disable Start-Stop ([`startstop-disable`](../startstop-disable/)) the second and
+Comfort warm-up ([`comfort-warmup`](../comfort-warmup/)) the third; everything
+the tool gains later goes here too. This core feature owns the settings, rows and
+switches; `startstop-disable` and `comfort-warmup` own the watchers that act on
+the second and third ones.
 
 The page opens from the Connected Apps screen of the head unit, in the place the
 MirrorLink entry used to have. The tool's entry is called **NacWave Reborn**.
@@ -147,12 +148,13 @@ reads as part of the system:
 | line | one pixel, at the bottom of the labels |
 | indicator | `dpiPx(10)` high, half the width, under the active side, in the theme's own switch colour |
 
-### The rows of 0.2.0
+### The rows of 0.3.0
 
 | row | what it does |
 |---|---|
 | `CarPlay new statusbar` | switches the CarPlay status bar on and off. While it is off the stock bar is exactly as it was |
 | `Auto disable Start-Stop` | switches the Start-Stop watcher on and off. The watcher itself lives in [`startstop-disable`](../startstop-disable/); this row only owns the setting |
+| `Comfort warm-up` | switches the Comfort warm-up watcher on and off. The watcher itself lives in [`comfort-warmup`](../comfort-warmup/); this row only owns the setting |
 | `NWR version` | opens the versions view. It carries no value of its own: the right side is the system's own information mark (the `i in a circle` its list rows end with), and the row's name is tappable too |
 
 An installed feature's row appears because its name is in

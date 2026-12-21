@@ -4,11 +4,11 @@ The tool's **own page**, and the **service behind it**: the state every feature
 of the tool is switched with.
 
 The page is a settings-style screen with one row per installed feature that
-has something to switch -- the switches for the CarPlay status bar and Auto
-disable Start-Stop -- and a version row whose information mark opens a **versions
-view**. It opens from the **Connected Apps** screen of the head unit, in the
-place the MirrorLink entry used to have ("NacWave Reborn"). This is the entry
-point every feature of the tool is switched and configured from.
+has something to switch -- the switches for the CarPlay status bar, Auto disable
+Start-Stop and Comfort warm-up -- and a version row whose information mark opens
+a **versions view**. It opens from the **Connected Apps** screen of the head
+unit, in the place the MirrorLink entry used to have ("NacWave Reborn"). This is
+the entry point every feature of the tool is switched and configured from.
 
 The Start-Stop row is the switch for
 [`startstop-disable`](../startstop-disable/); that feature owns the watcher and
@@ -65,7 +65,9 @@ car**, and nothing here has **run on hardware**.
   something that does is the same service client the unit's own screens use.
   It carries `getStatusBarEnabled` / `sltSetStatusBarEnabled` for the status bar
   and `getStartStopDisableEnabled` / `sltSetStartStopDisableEnabled` for Auto
-  disable Start-Stop, each with its changed signal and read-only property.
+  disable Start-Stop and `getComfortWarmupEnabled` /
+  `sltSetComfortWarmupEnabled` for Comfort warm-up, each with its changed signal
+  and read-only property.
 - **The version** row carries no number of its own: every feature has its own
   `VERSION` file, the installation records the ones it installs in
   `/opt/nac_wave/config/versions`, and the last row's information mark opens the
