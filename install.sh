@@ -17,8 +17,9 @@
 #   1. connects, reads the firmware version and checks the markers
 #   2. shows the features that can be installed (the core is always in; all of
 #      them are on by default)
-#   3. builds what has to be built for the target (the core service, and the
-#      CarPlay music feature's library when it is chosen)
+#   3. builds what has to be built for the target (the core service, the
+#      Start-Stop watcher when chosen, and the CarPlay music feature's library
+#      when it is chosen)
 #   4. packs the payload and sends it to the unit's /tmp
 #   5. runs the unit side, which copies the files, patches the unit's own
 #      screens with marked blocks, keeps backups, writes the configuration and
@@ -32,7 +33,7 @@
 #
 # Options:
 #   --host HOST        root@UNIT (or NWR_HOST); required unless NWR_HOST is set
-#   --features LIST    comma separated, e.g. carplay-status-bar
+#   --features LIST    space separated, e.g. "carplay-status-bar startstop-disable"
 #   --all / --none     no menu: everything / nothing
 #   --force            install even when the firmware is not recognised
 #   --yes              never ask: install what is missing, and go ahead
@@ -51,6 +52,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 NWR_HOST=${NWR_HOST:-}
 NWR_FEATURES=""
+NWR_FEATURES_SET=0
 NWR_MODE=install
 NWR_FORCE=0
 NWR_ASSUME_YES=0
@@ -60,7 +62,7 @@ NWR_REBOOT=0
 NWR_DRY=0
 
 CORE=core
-KNOWN_FEATURES="carplay-status-bar carplay-music-info"
+KNOWN_FEATURES="carplay-status-bar startstop-disable carplay-music-info"
 
 say() { echo "[NWR] $*"; }
 die() { echo "[NWR] ERROR: $*" >&2; exit 1; }
@@ -74,9 +76,9 @@ usage() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --host) NWR_HOST=$2; shift 2 ;;
-        --features) NWR_FEATURES=$2; shift 2 ;;
-        --all) NWR_FEATURES=$KNOWN_FEATURES; shift ;;
-        --none) NWR_FEATURES=""; shift ;;
+        --features) NWR_FEATURES=$2; NWR_FEATURES_SET=1; shift 2 ;;
+        --all) NWR_FEATURES=$KNOWN_FEATURES; NWR_FEATURES_SET=1; shift ;;
+        --none) NWR_FEATURES=""; NWR_FEATURES_SET=1; shift ;;
         --force) NWR_FORCE=1; shift ;;
         --yes) NWR_ASSUME_YES=1; shift ;;
         --no-toolchain) NWR_TOOLCHAIN=0; shift ;;
@@ -189,6 +191,7 @@ firmware_check
 feature_title() {
     case "$1" in
         carplay-status-bar) echo "our status bar on the CarPlay screen (climate controls, clock)" ;;
+        startstop-disable) echo "Auto disable Start-Stop whenever the car re-enables it" ;;
         carplay-music-info) echo "the track title/album/artist on the cluster  [library only: nothing calls it yet]" ;;
         *) echo "$1" ;;
     esac
@@ -218,8 +221,12 @@ menu() {
                 [ "$i" = "$answer" ] && pick=$f
             done
             [ -n "$pick" ] || { say "no such number"; continue; }
+            kept=""
+            for x in $chosen; do
+                [ "$x" = "$pick" ] || kept="$kept $x"
+            done
             case " $chosen " in
-                *" $pick "*) chosen=$(echo "$chosen" | sed "s/\b$pick\b//") ;;
+                *" $pick "*) chosen=$kept ;;
                 *) chosen="$chosen $pick" ;;
             esac
         done
@@ -235,7 +242,7 @@ case "$NWR_MODE" in
         NWR_FEATURES=$KNOWN_FEATURES
         ;;
     *)
-        if [ -n "$NWR_FEATURES" ]; then
+        if [ "$NWR_FEATURES_SET" = 1 ]; then
             say "chosen on the command line: ${NWR_FEATURES:-none}"
         else
             menu
@@ -260,9 +267,9 @@ banner "build"
 BUILD_DIR=$HERE/build
 mkdir -p "$BUILD_DIR"
 
-need_service() {
+need_startstop() {
     for f in $NWR_FEATURES; do
-        [ "$f" = carplay-status-bar ] && return 0
+        [ "$f" = startstop-disable ] && return 0
     done
     return 1
 }
@@ -362,19 +369,34 @@ else
     CFLAGS_TARGET="-target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2"
     GLIB_CFLAGS=$(pkg-config --cflags gio-2.0)
 
-    if need_service; then
-        say "building the core service ..."
+    # The core service is always built: the core is installed regardless of
+    # which features are chosen, because it owns the page and both switches.
+    say "building the core service ..."
+    # shellcheck disable=SC2086
+    zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/nacwavereborn-core/src/service/nwr_state.c" \
+        -o "$BUILD_DIR/nwr_state.o"
+    zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/nacwavereborn-core/src/service/nwr_core_service.c" \
+        -o "$BUILD_DIR/nwr_core_service.o"
+    zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -O2 -s \
+        "$BUILD_DIR/nwr_state.o" "$BUILD_DIR/nwr_core_service.o" \
+        -L"$LIBS" -lgio-2.0 -lgobject-2.0 -lglib-2.0 \
+        -o "$BUILD_DIR/nwr_core_service"
+    say "built $BUILD_DIR/nwr_core_service"
+
+    if need_startstop; then
+        say "building the Start-Stop watcher ..."
         # shellcheck disable=SC2086
-        zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/nacwavereborn-core/src/service/nwr_state.c" \
-            -o "$BUILD_DIR/nwr_state.o"
+        zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/startstop-disable/src/service/nwr_startstop_logic.c" \
+            -o "$BUILD_DIR/nwr_startstop_logic.o"
         # shellcheck disable=SC2086
-        zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/nacwavereborn-core/src/service/nwr_core_service.c" \
-            -o "$BUILD_DIR/nwr_core_service.o"
+        zig cc $CFLAGS_TARGET $GLIB_CFLAGS -c "$HERE/features/startstop-disable/src/service/nwr_startstop_service.c" \
+            -o "$BUILD_DIR/nwr_startstop_service.o"
         zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -O2 -s \
-            "$BUILD_DIR/nwr_state.o" "$BUILD_DIR/nwr_core_service.o" \
+            "$BUILD_DIR/nwr_state.o" "$BUILD_DIR/nwr_startstop_logic.o" \
+            "$BUILD_DIR/nwr_startstop_service.o" \
             -L"$LIBS" -lgio-2.0 -lgobject-2.0 -lglib-2.0 \
-            -o "$BUILD_DIR/nwr_core_service"
-        say "built $BUILD_DIR/nwr_core_service"
+            -o "$BUILD_DIR/nwr_startstop_service"
+        say "built $BUILD_DIR/nwr_startstop_service"
     fi
 
     if need_music_info; then
@@ -406,7 +428,7 @@ banner "payload"
 
 pack() {
     rm -rf "$STAGE"
-    mkdir -p "$STAGE/unit" "$STAGE/qml" "$STAGE/blocks" "$STAGE/assets" "$STAGE/service"
+    mkdir -p "$STAGE/unit" "$STAGE/qml" "$STAGE/blocks" "$STAGE/assets" "$STAGE/service" "$STAGE/versions"
 
     cp "$HERE"/install/unit/*.sh "$STAGE/unit/"
     cp "$HERE"/install/firmware.conf "$STAGE/unit/"
@@ -414,13 +436,23 @@ pack() {
     cp "$HERE"/features/nacwavereborn-core/src/qml/*.qml "$STAGE/qml/"
     cp "$HERE"/features/nacwavereborn-core/src/assets/nwr*.png "$STAGE/assets/"
     cp "$HERE"/features/nacwavereborn-core/VERSION "$STAGE/VERSION"
+    # One version per feature, for the core page's versions view. The unit side
+    # turns the ones that are installed into /opt/nac_wave/config/versions.
+    cp "$HERE"/features/nacwavereborn-core/VERSION "$STAGE/versions/nacwavereborn-core"
+    cp "$HERE"/features/carplay-status-bar/VERSION "$STAGE/versions/carplay-status-bar"
+    cp "$HERE"/features/carplay-music-info/VERSION "$STAGE/versions/carplay-music-info"
+    cp "$HERE"/features/startstop-disable/VERSION "$STAGE/versions/startstop-disable"
     cp "$HERE"/features/carplay-status-bar/install/statusbar.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/page-overlay.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/entry.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/src/service/NacWaveRebornService.xml "$STAGE/service/"
+    cp "$HERE"/features/startstop-disable/install/nwr-startstop.service "$STAGE/service/"
 
     if [ -f "$BUILD_DIR/nwr_core_service" ]; then
         cp "$BUILD_DIR/nwr_core_service" "$STAGE/service/"
+    fi
+    if need_startstop && [ -f "$BUILD_DIR/nwr_startstop_service" ]; then
+        cp "$BUILD_DIR/nwr_startstop_service" "$STAGE/service/"
     fi
     if [ -f "$BUILD_DIR/carplay_music_info.so" ]; then
         cp "$BUILD_DIR/carplay_music_info.so" "$STAGE/lib-carplay_music_info.so"

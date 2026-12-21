@@ -313,9 +313,9 @@ screens -- is host-testable as well:
 sh install/tests/patch_test.sh
 ```
 
-The service itself runs on a development machine too: it takes the two state
-paths and the bus name as options, and `--print` reports the state it would
-start with and exits without needing a bus.
+The service itself runs on a development machine too: it takes the session and
+configured-default directories and the bus name as options, and `--print`
+reports the state it would start with and exits without needing a bus.
 
 ```sh
 cc -Wall -Wextra -O2 $(pkg-config --cflags --libs gio-2.0) \
@@ -324,10 +324,47 @@ cc -Wall -Wextra -O2 $(pkg-config --cflags --libs gio-2.0) \
   -o /tmp/nwr_core_service && /tmp/nwr_core_service --print
 ```
 
-Both were run while this feature was written: the state test passes, and both
-sources compile for `arm-linux-gnueabi.2.11`/`cortex_a9` as `ELF 32-bit LSB
-relocatable, ARM, EABI5`. The service has not been put on a bus yet — see the
-feature's design notes for what still has to be checked on a car.
+The state test and the service source compile for
+`arm-linux-gnueabi.2.11`/`cortex_a9` as `ELF 32-bit LSB relocatable, ARM,
+EABI5`. The service has not been put on a bus yet — see the feature's design
+notes for what still has to be checked on a car.
+
+## Building `startstop-disable`'s watcher
+
+The Auto disable Start-Stop watcher is a second program. Its decision logic is
+plain C and host-tested; the service around it uses GLib's GIO/GDBus. It links
+the same target glib/gio as the core service and reuses the core state module.
+
+```sh
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2 \
+  $(pkg-config --cflags gio-2.0) \
+  -c features/nacwavereborn-core/src/service/nwr_state.c \
+  -o nwr_state.o
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2 \
+  -c features/startstop-disable/src/service/nwr_startstop_logic.c
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2 \
+  $(pkg-config --cflags gio-2.0) \
+  -c features/startstop-disable/src/service/nwr_startstop_service.c
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -O2 -s <objects> \
+  -Larm_libs -lgio-2.0 -lgobject-2.0 -lglib-2.0 -o nwr_startstop_service
+```
+
+`install.sh` builds it only when `startstop-disable` is chosen; the core
+service is built unconditionally. The pure logic and the host-buildable
+service are covered in [`features/startstop-disable/README.md`](features/startstop-disable/README.md)
+and its design notes. It compiles for the target but **has never been run on
+hardware**; the car-side checks are listed in those design notes.
+
+## Feature versions
+
+Every feature carries its own `VERSION` file in its directory — the core
+(`features/nacwavereborn-core/VERSION`), the status bar, the music feature and
+the Start-Stop watcher. The installer copies the one belonging to each feature
+it installs, with the feature's display name, into
+`/opt/nac_wave/config/versions`; the core page's versions view reads that file.
+Nothing else has to know the numbers, so a feature can be versioned on its own
+without touching the core: bump its `VERSION`, and the next installation records
+it. A feature that is not installed is not in the file.
 
 ## What we have NOT verified yet
 

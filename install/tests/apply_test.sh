@@ -1,0 +1,335 @@
+#!/bin/sh
+# ============================================================================
+# install/tests/apply_test.sh — the unit-side installation, on a computer.
+#
+# Runs install/unit/apply.sh against a temporary unit tree: fake stock screens
+# with the anchors the blocks expect, a fake payload, and a stub systemctl so
+# nothing touches this machine's services. It checks that
+#
+#   1. installing both switch features leaves core + Start-Stop binaries, both
+#      units and links, both configured defaults at 1, and both stock screens
+#      patched;
+#   2. running the same installation again changes nothing;
+#   3. deselecting startstop-disable removes its unit/binary and sets its
+#      configured default to 0 while the core stays in place;
+#   4. deselecting carplay-status-bar restores its stock screen byte for byte
+#      and leaves no statusbar row, while the watcher installs cleanly;
+#   5. --status reports both configured defaults and the services;
+#   6. --uninstall removes units, links, binaries, descriptor, Start-Stop
+#      configured/session files and QML directories, restores both stock
+#      screens, and keeps the backups.
+#
+# usage: sh install/tests/apply_test.sh
+# ============================================================================
+
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+APPLY="$HERE/../unit/apply.sh"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+checks=0
+failed=0
+check() { # condition-description passed-flag
+    checks=$((checks + 1))
+    if [ "$1" != 1 ]; then
+        failed=$((failed + 1))
+        echo "FAIL  $2"
+    fi
+}
+
+expect_file() { # path
+    if [ -f "$1" ]; then check 1 "$2"; else check 0 "$2"; fi
+}
+expect_absent() { # path
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then check 1 "$2"; else check 0 "$2"; fi
+}
+expect_line() { # file exact-line
+    if grep -qxF -- "$2" "$1" 2>/dev/null; then check 1 "$3"; else check 0 "$3"; fi
+}
+expect_no_line() { # file exact-line
+    if grep -qxF -- "$2" "$1" 2>/dev/null; then check 0 "$3"; else check 1 "$3"; fi
+}
+expect_contains() { # file pattern
+    if grep -q -- "$2" "$1" 2>/dev/null; then check 1 "$3"; else check 0 "$3"; fi
+}
+expect_no_contains() { # file pattern
+    if grep -q -- "$2" "$1" 2>/dev/null; then check 0 "$3"; else check 1 "$3"; fi
+}
+
+mkdir -p "$tmp/bin" "$tmp/data" "$tmp/root/etc" "$tmp/root/usr" \
+         "$tmp/session" "$tmp/payload/qml" "$tmp/payload/blocks" \
+         "$tmp/payload/assets" "$tmp/payload/service" "$tmp/original"
+
+# --- the stub systemctl ----------------------------------------------------
+
+cat > "$tmp/bin/systemctl" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$NWR_TEST_SYSTEMCTL_LOG"
+unit=""
+for arg in "$@"; do
+    case "$arg" in
+        nwr-*.service) unit=$arg ;;
+    esac
+done
+marker="$NWR_TEST_SYSTEMCTL_LOG.running.$unit"
+case "${1:-}" in
+    is-active) [ -n "$unit" ] && [ -f "$marker" ]; exit $? ;;
+    restart|start) [ -n "$unit" ] && : > "$marker"; exit 0 ;;
+    stop) [ -n "$unit" ] && rm -f "$marker"; exit 0 ;;
+    *) exit 0 ;;
+esac
+SH
+chmod 755 "$tmp/bin/systemctl"
+PATH="$tmp/bin:$PATH"
+export PATH
+NWR_TEST_SYSTEMCTL_LOG="$tmp/systemctl.log"
+export NWR_TEST_SYSTEMCTL_LOG
+
+# --- the fake unit trees ---------------------------------------------------
+
+statusbar_stock="$tmp/data/HMIApplications/UIFramework/UIFwkApplications/HMIInternalApplication/qml/StatusBar/ScreenUILogicZ4.qml"
+internet_stock="$tmp/data/HMIApplications/Conn/Internet/qml/InternetHMILib/INTERNET_0006SkinLogic.qml"
+mkdir -p "$(dirname "$statusbar_stock")" "$(dirname "$internet_stock")"
+cat > "$statusbar_stock" <<'QML'
+Item {
+    id: idScreenUILogicZ5
+
+    Item { id: stock }
+}
+QML
+cat > "$internet_stock" <<'QML'
+Item {
+    id: root
+
+    // internet_6101_Button_MirrorLink
+    Button { id: mirrorlink }
+}
+QML
+cp "$statusbar_stock" "$tmp/original/statusbar.qml"
+cp "$internet_stock" "$tmp/original/internet.qml"
+
+# --- the fake payload ------------------------------------------------------
+
+payload=$tmp/payload
+printf '9.9.9-test\n' > "$payload/VERSION"
+mkdir -p "$payload/versions"
+printf '9.9.9-test\n' > "$payload/versions/nacwavereborn-core"
+printf '1.2.3\n' > "$payload/versions/carplay-status-bar"
+printf '4.5.6\n' > "$payload/versions/carplay-music-info"
+printf '7.8.9\n' > "$payload/versions/startstop-disable"
+printf '// NwrState fixture\n' > "$payload/qml/NwrState.qml"
+printf '// CarPlayStatusBar fixture\n' > "$payload/qml/CarPlayStatusBar.qml"
+printf '// TemperatureControl fixture\n' > "$payload/qml/TemperatureControl.qml"
+printf '// DottedSeparator fixture\n' > "$payload/qml/DottedSeparator.qml"
+for image in nwr nwr_click nwr_disable; do
+    printf 'png fixture\n' > "$payload/assets/$image.png"
+done
+printf '%s\n' '// >>> NWR test page-overlay' '// page overlay block' \
+    '// <<< NWR test page-overlay' > "$payload/blocks/page-overlay.block.qml"
+printf '%s\n' '// >>> NWR test entry' '// entry block' \
+    '// <<< NWR test entry' > "$payload/blocks/entry.block.qml"
+printf '%s\n' '// >>> NWR test statusbar' '// statusbar block' \
+    '// <<< NWR test statusbar' > "$payload/blocks/statusbar.block.qml"
+printf 'core binary fixture\n' > "$payload/service/nwr_core_service"
+printf 'startstop binary fixture\n' > "$payload/service/nwr_startstop_service"
+printf '<SFW/>\n' > "$payload/service/NacWaveRebornService.xml"
+printf '%s\n' '[Unit]' 'Description=NacWave Reborn test watcher' \
+    > "$payload/service/nwr-startstop.service"
+
+# --- the test environment --------------------------------------------------
+
+NWR_BASE_DIR=$tmp/opt/nac_wave
+NWR_DATA_DIR=$tmp/data
+NWR_ROOT_DIR=$tmp/root
+NWR_PAYLOAD_DIR=$payload
+NWR_SESSION_DIR=$tmp/session
+export NWR_BASE_DIR NWR_DATA_DIR NWR_ROOT_DIR NWR_PAYLOAD_DIR NWR_SESSION_DIR
+base=$NWR_BASE_DIR
+root=$NWR_ROOT_DIR
+units=$root/etc/systemd/system
+wants=$units/basic.target.wants
+
+run_apply() {
+    sh "$APPLY" "$@"
+}
+
+# --- 1. install both switch features --------------------------------------
+
+run_apply --features "carplay-status-bar startstop-disable"
+
+expect_file "$base/version" "the version is installed"
+check "$( [ "$(cat "$base/version")" = '9.9.9-test' ] && echo 1 || echo 0 )" \
+    "the installed version is the payload's"
+expect_file "$base/config/features" "the installed features list is written"
+expect_line "$base/config/features" "carplay-status-bar" \
+    "the status bar is in the installed features list"
+expect_contains "$base/config/features" "^startstop-disable$" \
+    "Auto disable Start-Stop is in the installed features list"
+check "$( [ "$(cat "$base/config/statusbar")" = 'statusbar=1' ] && echo 1 || echo 0 )" \
+    "the status bar configured default is 1"
+check "$( [ "$(cat "$base/config/startstop")" = 'startstop=1' ] && echo 1 || echo 0 )" \
+    "the Start-Stop configured default is 1"
+expect_file "$base/config/versions" "the versions file is written"
+expect_line "$base/config/versions" "$(printf 'nwr-core\tNWR Core\t9.9.9-test')" \
+    "the versions file lists the core"
+expect_line "$base/config/versions" "$(printf 'carplay-status-bar\tCarPlay status bar\t1.2.3')" \
+    "the versions file lists the status bar with its version"
+expect_line "$base/config/versions" "$(printf 'startstop-disable\tAuto disable Start-Stop\t7.8.9')" \
+    "the versions file lists the Start-Stop watcher with its version"
+expect_no_contains "$base/config/versions" "carplay-music-info" \
+    "a feature that is not installed is not in the versions file"
+check "$( [ -x "$base/bin/nwr_core_service" ] && echo 1 || echo 0 )" \
+    "the core service binary is installed executable"
+check "$( [ -x "$base/bin/nwr_startstop_service" ] && echo 1 || echo 0 )" \
+    "the Start-Stop watcher binary is installed executable"
+expect_file "$base/bin/nwr_core_service" "the core service binary exists"
+expect_file "$base/bin/nwr_startstop_service" "the watcher binary exists"
+expect_file "$units/nwr-core.service" "the core service unit is written"
+expect_file "$units/nwr-startstop.service" "the watcher unit is written"
+if [ -L "$wants/nwr-core.service" ]; then check 1 "the core unit is linked"; else check 0 "the core unit is linked"; fi
+if [ -L "$wants/nwr-startstop.service" ]; then check 1 "the watcher unit is linked"; else check 0 "the watcher unit is linked"; fi
+check "$( [ "$(readlink "$wants/nwr-startstop.service")" = '../nwr-startstop.service' ] && echo 1 || echo 0 )" \
+    "the watcher link points at its unit"
+expect_file "$root/usr/share/ovip/AppFwk/NacWaveRebornService.xml" \
+    "the core service descriptor is installed"
+expect_file "$(dirname "$statusbar_stock")/nwr/CarPlayStatusBar.qml" \
+    "the status bar QML is placed beside the stock screen"
+expect_file "$(dirname "$internet_stock")/nwr/NwrState.qml" \
+    "the core page QML is placed beside the Internet screen"
+expect_contains "$statusbar_stock" ">>> NWR test statusbar" \
+    "the status bar screen is patched"
+expect_contains "$internet_stock" ">>> NWR test page-overlay" \
+    "the Connected Apps page overlay is patched"
+expect_contains "$internet_stock" ">>> NWR test entry" \
+    "the Connected Apps entry is patched"
+expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "restart nwr-core.service" \
+    "the core service is started or restarted"
+expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "restart nwr-startstop.service" \
+    "the watcher is started or restarted"
+
+status=$(run_apply --status)
+check "$(printf '%s\n' "$status" | grep -qx 'startstop default: startstop=1' && echo 1 || echo 0)" \
+    "--status reports the Start-Stop configured default"
+check "$(printf '%s\n' "$status" | grep -qx 'statusbar default: statusbar=1' && echo 1 || echo 0)" \
+    "--status reports the status bar configured default"
+check "$(printf '%s\n' "$status" | grep -qx 'startstop service: installed' && echo 1 || echo 0)" \
+    "--status reports the watcher installed"
+check "$(printf '%s\n' "$status" | grep -qx 'startstop service: running' && echo 1 || echo 0)" \
+    "--status reports the watcher running"
+check "$(printf '%s\n' "$status" | grep -qx 'core service: running' && echo 1 || echo 0)" \
+    "--status reports the core service running"
+check "$(printf '%s\n' "$status" | grep -qxF 'version: NWR Core 9.9.9-test' && echo 1 || echo 0)" \
+    "--status reports the core version"
+check "$(printf '%s\n' "$status" | grep -qxF 'version: CarPlay status bar 1.2.3' && echo 1 || echo 0)" \
+    "--status reports the status bar version"
+check "$(printf '%s\n' "$status" | grep -qxF 'version: Auto disable Start-Stop 7.8.9' && echo 1 || echo 0)" \
+    "--status reports the Start-Stop version"
+
+# --- 2. idempotence --------------------------------------------------------
+
+before_statusbar=$(cat "$statusbar_stock")
+before_internet=$(cat "$internet_stock")
+run_apply --features "carplay-status-bar startstop-disable"
+check "$( [ "$(cat "$statusbar_stock")" = "$before_statusbar" ] && echo 1 || echo 0 )" \
+    "a second install leaves the status bar screen byte for byte"
+check "$( [ "$(cat "$internet_stock")" = "$before_internet" ] && echo 1 || echo 0 )" \
+    "a second install leaves the Internet screen byte for byte"
+check "$( [ "$(grep -c '>>> NWR test statusbar' "$statusbar_stock")" = 1 ] && echo 1 || echo 0 )" \
+    "the status bar block is inserted once"
+check "$( [ "$(grep -c '>>> NWR test entry' "$internet_stock")" = 1 ] && echo 1 || echo 0 )" \
+    "the entry block is inserted once"
+
+# --- 3. deselect startstop-disable -----------------------------------------
+
+run_apply --features "carplay-status-bar"
+expect_no_line "$base/config/features" "startstop-disable" \
+    "deselecting Start-Stop removes it from the installed list"
+check "$( [ "$(cat "$base/config/startstop")" = 'startstop=0' ] && echo 1 || echo 0 )" \
+    "deselecting Start-Stop sets its configured default to 0"
+check "$( [ "$(cat "$base/config/statusbar")" = 'statusbar=1' ] && echo 1 || echo 0 )" \
+    "the status bar stays configured on"
+expect_absent "$base/bin/nwr_startstop_service" \
+    "deselecting Start-Stop removes its binary"
+expect_absent "$units/nwr-startstop.service" \
+    "deselecting Start-Stop removes its unit"
+expect_absent "$wants/nwr-startstop.service" \
+    "deselecting Start-Stop removes its boot link"
+expect_no_contains "$base/config/versions" "startstop-disable" \
+    "deselecting Start-Stop drops it from the versions file"
+expect_file "$base/bin/nwr_core_service" "the core binary remains installed"
+expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "stop nwr-startstop.service" \
+    "deselecting Start-Stop stops the watcher"
+
+# --- 4. deselect the status bar, keep Start-Stop ---------------------------
+
+session_marker=$tmp/session/startstop
+printf 'startstop=1\n' > "$session_marker"
+printf 'statusbar=1\n' > "$tmp/session/statusbar"
+run_apply --features "startstop-disable"
+check "$( [ "$(cat "$statusbar_stock")" = "$(cat "$tmp/original/statusbar.qml")" ] && echo 1 || echo 0 )" \
+    "deselecting the status bar restores its stock screen byte for byte"
+check "$( [ "$(cat "$base/config/statusbar")" = 'statusbar=0' ] && echo 1 || echo 0 )" \
+    "deselecting the status bar sets its configured default to 0"
+check "$( [ "$(cat "$base/config/startstop")" = 'startstop=1' ] && echo 1 || echo 0 )" \
+    "the Start-Stop configured default is 1 again"
+expect_absent "$(dirname "$statusbar_stock")/nwr" \
+    "deselecting the status bar removes its QML directory"
+expect_contains "$base/config/features" "^startstop-disable$" \
+    "Start-Stop is in the installed list"
+expect_no_line "$base/config/features" "carplay-status-bar" \
+    "the status bar is not in the installed list"
+check "$( [ -x "$base/bin/nwr_startstop_service" ] && echo 1 || echo 0 )" \
+    "the Start-Stop watcher binary is installed"
+expect_file "$units/nwr-startstop.service" "the Start-Stop watcher unit is installed"
+expect_file "$base/bin/nwr_core_service" "the core binary stays without the status bar"
+expect_no_contains "$base/config/versions" "carplay-status-bar" \
+    "the versions file follows the installed features"
+expect_line "$base/config/versions" "$(printf 'nwr-core\tNWR Core\t9.9.9-test')" \
+    "the core stays in the versions file"
+expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "restart nwr-core.service" \
+    "the core service is started even without the status bar feature"
+
+# --- 5. uninstall ----------------------------------------------------------
+
+run_apply --uninstall
+
+check "$( [ "$(cat "$statusbar_stock")" = "$(cat "$tmp/original/statusbar.qml")" ] && echo 1 || echo 0 )" \
+    "uninstall restores the status bar screen byte for byte"
+check "$( [ "$(cat "$internet_stock")" = "$(cat "$tmp/original/internet.qml")" ] && echo 1 || echo 0 )" \
+    "uninstall restores the Internet screen byte for byte"
+expect_absent "$base/bin/nwr_core_service" "uninstall removes the core binary"
+expect_absent "$base/bin/nwr_startstop_service" "uninstall removes the watcher binary"
+expect_absent "$units/nwr-core.service" "uninstall removes the core unit"
+expect_absent "$units/nwr-startstop.service" "uninstall removes the watcher unit"
+expect_absent "$wants/nwr-core.service" "uninstall removes the core boot link"
+expect_absent "$wants/nwr-startstop.service" "uninstall removes the watcher boot link"
+expect_absent "$root/usr/share/ovip/AppFwk/NacWaveRebornService.xml" \
+    "uninstall removes the core descriptor"
+expect_absent "$base/config/startstop" "uninstall removes the Start-Stop configured default"
+expect_absent "$base/config/statusbar" "uninstall removes the status bar configured default"
+expect_absent "$base/config/features" "uninstall removes the installed features list"
+expect_absent "$base/config/versions" "uninstall removes the versions file"
+expect_absent "$session_marker" "uninstall removes the Start-Stop session state"
+expect_absent "$tmp/session/statusbar" "uninstall removes the status bar session state"
+expect_absent "$base/version" "uninstall removes the installed version"
+expect_absent "$(dirname "$statusbar_stock")/nwr" \
+    "uninstall removes the status bar QML directory"
+expect_absent "$(dirname "$internet_stock")/nwr" \
+    "uninstall removes the core QML directory"
+check "$( [ -d "$base/backup" ] && echo 1 || echo 0 )" \
+    "uninstall keeps the backups"
+status=$(run_apply --status)
+check "$(printf '%s\n' "$status" | grep -qx 'startstop service: not installed' && echo 1 || echo 0)" \
+    "--status after uninstall reports no watcher"
+check "$(printf '%s\n' "$status" | grep -q '^version:' && echo 0 || echo 1)" \
+    "--status after uninstall reports no versions"
+check "$(printf '%s\n' "$status" | grep -qx 'core service: installed' && echo 0 || echo 1)" \
+    "--status after uninstall no longer reports the core binary installed"
+check "$(printf '%s\n' "$status" | grep -qx 'installed features: none' && echo 1 || echo 0)" \
+    "--status after uninstall reports no installed features"
+
+echo "$checks checks, $failed failed"
+[ "$failed" = 0 ] || exit 1

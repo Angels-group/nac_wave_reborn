@@ -51,6 +51,7 @@ The bar itself is written. It has **not been put in place on a car** and has
   press-and-hold behaviour and its "open the climate screen" tap.
 - `src/qml/DottedSeparator.qml` — the divider the stock toolbar uses between a
   group and what follows it.
+- `VERSION` — the feature's own version, shown in the core page's versions view.
 
 ## How it works
 
@@ -70,8 +71,9 @@ The bar itself is written. It has **not been put in place on a car** and has
   warning) and the time handler, with the unit and the time wording taken from
   the platform's own translated labels.
 - **The enable state** is read from two plain text files (a session one in
-  memory and a configured default); neither present means off, which is what a
-  fresh installation does.
+  memory and a configured default); neither present means off. The installer
+  leaves the configured default at `1` when the feature is selected, so an
+  installed status bar starts switched on.
 
 ## What is not done
 
@@ -86,6 +88,9 @@ The bar itself is written. It has **not been put in place on a car** and has
   on the core page needs the tool's own core service to change the state. The
   service is written (see the core feature); how it is started on a car is part
   of the same installation step.
+- **Start-Stop interaction.** The same core page now has a second switch,
+  Auto disable Start-Stop (see [`startstop-disable`](../../startstop-disable/)).
+  That watcher is separate from this bar and has not been run on hardware.
 - **A few in-place checks**, listed in the design notes: the crop of the stock
   panel, the translation contexts and the climate API's module in the status
   bar's own context.

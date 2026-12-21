@@ -10,6 +10,10 @@
 //   }
 //
 // Every entry the page gains later uses the same row.
+//
+// The name itself is tappable and raises clicked(); the right side keeps its own
+// control (a switch, a value, a button). Rows whose name opens something use
+// it; rows that do not simply ignore the signal.
 
 import QtQuick 2.0
 
@@ -19,6 +23,8 @@ Item {
     id: row
 
     property string label: ""
+
+    signal clicked()
 
     default property alias rightContent: slot.data
 
@@ -59,5 +65,15 @@ Item {
         anchors.bottom: parent.bottom
         height: ScreenInfo.dpiPx(1)
         color: Style.prUniverseAmbiance.colorLineSecondary
+    }
+
+    // The name is a target of its own: it stops at the right slot, so the
+    // control there (the switch, the info button) keeps its own press.
+    MouseArea {
+        anchors.left: parent.left
+        anchors.right: slot.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        onClicked: row.clicked()
     }
 }

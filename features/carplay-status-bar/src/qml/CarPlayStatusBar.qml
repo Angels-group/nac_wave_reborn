@@ -40,10 +40,10 @@ Item {
     //   /opt/nac_wave/config/statusbar     the configured default
     //
     // Both hold one line, "statusbar=1" or "statusbar=0". The session state
-    // wins; the configured default is what the installer leaves behind; neither
-    // file present means off. QML can read files but cannot write them, so the
-    // writer is the tool's own core service -- see the core feature's design
-    // notes.
+    // wins; the configured default is what the installer leaves behind (1 when
+    // the feature is selected, 0 otherwise); neither file present means off.
+    // QML can read files but cannot write them, so the writer is the tool's own
+    // core service -- see the core feature's design notes.
     // ------------------------------------------------------------------
 
     property bool featureEnabled: false

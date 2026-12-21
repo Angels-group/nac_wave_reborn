@@ -2,32 +2,38 @@
 
 ## What this is
 
-The tool's own page: one row per feature of the tool, plus the state those rows
-switch. The CarPlay status bar
-([`carplay-status-bar`](../carplay-status-bar/)) is the first row; everything
-the tool gains later goes here too.
+The tool's own page: a row per installed feature that has something to switch,
+plus the version. The CarPlay status bar
+([`carplay-status-bar`](../carplay-status-bar/)) is the first row and Auto
+disable Start-Stop ([`startstop-disable`](../startstop-disable/)) is the
+second; everything the tool gains later goes here too. This core feature owns
+both settings, rows and switches; `startstop-disable` owns the watcher that
+acts on the second one.
 
 The page opens from the Connected Apps screen of the head unit, in the place the
 MirrorLink entry used to have. The tool's entry is called **NacWave Reborn**.
 
 ## The state contract
 
-Every feature of the tool is switched through two plain text files:
+Every feature of the tool is switched through two plain text files of its own:
 
 | file | what it is |
 |---|---|
-| `/var/volatile/nwr/statusbar` | the session state -- memory only, gone on reboot |
-| `/opt/nac_wave/config/statusbar` | the configured default, left by the installer |
+| `/var/volatile/nwr/<key>` | the session state -- memory only, gone on reboot |
+| `/opt/nac_wave/config/<key>` | the configured default, left by the installer |
 
-Both hold one line, `<key>=1` or `<key>=0` — `statusbar` for the CarPlay
-status bar, a feature's own key for each feature that follows. The session state wins, the
+Both hold one line, `<key>=1` or `<key>=0`. `statusbar` is the CarPlay status
+bar and `startstop` is Auto disable Start-Stop (see
+[`startstop-disable`](../startstop-disable/)). The session state wins, the
 configured default is the fallback, and neither file present means **off**.
+
+The installer leaves the configured default at `1` for a feature that is
+installed, so installed features start switched on; a unit with neither file
+present is off. The session state can be switched off on the page without
+touching the configured default, and a reboot returns to the default.
 
 Why it is built this way:
 
-- **Off unless switched on.** A unit with the tool in place but never switched
-  on behaves exactly like a stock unit. This is the property every feature here
-  must keep: being installed is not being enabled.
 - **Nothing is written to the car's own storage at runtime.** The session state
   lives in memory, so a reboot returns every feature to the configured default.
   A tool that wrote a car's flash on every switch would risk the unit for no
@@ -49,9 +55,8 @@ and started by the installation:
 | bus name | `com.nacwavereborn.Service`, on the system bus |
 | interface | `continental.services.INacWaveRebornService` |
 | object path | `/com/nacwavereborn/Service`, and `/` for a client that uses the root |
-| methods | `getStatusBarEnabled() -> b`, `sltSetStatusBarEnabled(i)` |
-| signal | `SgnStatusBarEnabledChanged(b)` |
-| property | `statusBarEnabled`, read-only, the same value |
+| status-bar API | `getStatusBarEnabled() -> b`, `sltSetStatusBarEnabled(i)`, signal `SgnStatusBarEnabledChanged(b)`, property `statusBarEnabled` (read-only) |
+| Start-Stop API | `getStartStopDisableEnabled() -> b`, `sltSetStartStopDisableEnabled(i)`, signal `SgnStartStopDisableEnabledChanged(b)`, property `startStopDisableEnabled` (read-only) |
 
 **Why a service at all.** QML reads files but does not write them, and the only
 channel a QML screen has to something that can write is the service client the
@@ -85,9 +90,11 @@ not by the descriptor.
 5. **Starting it at boot.** On this firmware the root filesystem is read-only
    with a memory layer over it, so a boot hook means writing the root
    filesystem's own partition -- the same kind of write the installation
-   already makes for the screens. Until that is settled the installation starts
-   the service, and after a reboot the configured default governs until it is
-   started again.
+   already makes for the screens. The installation writes
+   `etc/systemd/system/nwr-core.service`, links it into `basic.target.wants`
+   and starts it once; whether the unit's own startup picks that unit up has not
+   been seen on a car. After a reboot the configured default (or any surviving
+   session file) governs until the service is running.
 
 ### If the descriptor route does not work
 
@@ -140,12 +147,37 @@ reads as part of the system:
 | line | one pixel, at the bottom of the labels |
 | indicator | `dpiPx(10)` high, half the width, under the active side, in the theme's own switch colour |
 
-### The rows of 0.1.0
+### The rows of 0.2.0
 
 | row | what it does |
 |---|---|
-| `CarPlay new statusbar` | switches the CarPlay status bar on and off. Off is the default, and while it is off the stock bar is exactly as it was |
-| `NWR version` | shows the tool's version. It is informational: pressing it does nothing |
+| `CarPlay new statusbar` | switches the CarPlay status bar on and off. While it is off the stock bar is exactly as it was |
+| `Auto disable Start-Stop` | switches the Start-Stop watcher on and off. The watcher itself lives in [`startstop-disable`](../startstop-disable/); this row only owns the setting |
+| `NWR version` | opens the versions view. It carries no value of its own: the right side is the system's own information mark (the `i in a circle` its list rows end with), and the row's name is tappable too |
+
+An installed feature's row appears because its name is in
+`/opt/nac_wave/config/features`; installed features start with their switch on.
+A feature that is not installed contributes no row, and neither file present
+means off.
+
+### The versions view
+
+The last row opens a second view in the same page frame — the same top bar and
+trame, the title changing to `NWR version`, the back arrow returning to the
+rows. It lists one row per entry:
+
+| part | where it comes from |
+|---|---|
+| the name | the entry's display name in `/opt/nac_wave/config/versions` |
+| the version | the same file, right-aligned in the row's right slot |
+
+That file is written by the installation from the `VERSION` file each feature
+carries in its source directory. It holds the core first and then every feature
+that was installed, one `key`/`name`/`version` line each; a feature that was not
+installed has no line, because there is nothing of it on the unit to report. The
+view is therefore the honest answer to “which versions are on this unit?” — and,
+because the core and a feature can be updated separately, the place a drifted
+pair is noticed.
 
 The columns, sizes and the phone-side of the tool are out of scope here; this is
 the frame the later rows are added to.
@@ -172,10 +204,18 @@ step.
 
 ## The version
 
-The tool's version lives in this feature's `VERSION` file and is installed next
-to the rest of the tool's files. The page reads it from there, so the page and
-the release never drift apart. Showing it on a page of its own is deliberately
-not done: a row is enough until the tool has something else to say.
+Every feature carries a `VERSION` file in its own directory — `VERSION` for the
+core, one for each feature — and the installation copies the one belonging to
+each feature it installs into `/opt/nac_wave/config/versions`, together with the
+feature's display name. The versions view reads that file, so what it shows is
+what is actually on the unit and cannot drift from the release: the core first,
+then the features that are installed, each with its own version. A feature that
+is not installed is not in the file at all.
+
+Splitting the version per feature is the point: the core can stay behind while a
+feature is updated, and the versions view is where that is seen without opening a
+terminal. The earlier page showed a single number, which could not tell the two
+apart.
 
 ## What this feature does not do
 
@@ -191,8 +231,9 @@ not done: a row is enough until the tool has something else to say.
    all. See "The core service": the checks listed there are what decides it, and
    the two fallbacks if the descriptor route does not work.
 2. **Putting the entry in place**, and where the page's components are placed so
-   that the screen that hosts the entry can load them. This is the tool's
-   installation, written next.
+   that the screen that hosts the entry can load them. The installation writes
+   those marked blocks and files and has been exercised on a host; loading them
+   on a car is still to be seen.
 3. **Showing the page**: as a screen of its own (in which case the platform's
    close is wired to `closeRequested()`) or over the screen that opened it (in
    which case the host hides it). Both work with the same page.

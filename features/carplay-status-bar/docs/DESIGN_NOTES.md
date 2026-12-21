@@ -124,8 +124,10 @@ Two plain text files, each one line, holding `statusbar=1` or `statusbar=0`:
 | `/opt/nac_wave/config/statusbar` | the configured default, left by the installer |
 
 The session state wins, the configured default is the fallback, and neither file
-present means **off** -- so a unit that has the feature in place but was never
-switched on looks exactly like a stock unit.
+present means **off** -- so a unit with no configured state looks exactly like a
+stock unit. When the feature is selected, the installer leaves the configured
+default at `1`, so the bar starts switched on and can be switched off from the
+core page.
 
 The bar reads them with a plain file read (`XMLHttpRequest` on a `file://` URL)
 every couple of seconds and at start-up. QML reads files but does not write

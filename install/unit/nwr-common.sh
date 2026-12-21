@@ -24,6 +24,8 @@
 
 # Set NWR_BASE_DIR / NWR_DATA_DIR / NWR_ROOT_DIR only for a test on a computer:
 # with them the two trees are looked for elsewhere and nothing is mounted.
+# NWR_PAYLOAD_DIR / NWR_SESSION_DIR let a test keep the payload and session
+# state away from the real /tmp/nwr-install and /var/volatile.
 NWR_BASE=${NWR_BASE_DIR:-/opt/nac_wave}
 NWR_DATA_DIR=${NWR_DATA_DIR:-}
 NWR_ROOT_DIR=${NWR_ROOT_DIR:-}
@@ -32,7 +34,8 @@ NWR_BIN_DIR=$NWR_BASE/bin
 NWR_LIB_DIR=$NWR_BASE/lib
 NWR_CONFIG_DIR=$NWR_BASE/config
 NWR_BACKUP_DIR=$NWR_BASE/backup
-NWR_PAYLOAD=/tmp/nwr-install
+NWR_PAYLOAD=${NWR_PAYLOAD_DIR:-/tmp/nwr-install}
+NWR_SESSION_DIR=${NWR_SESSION_DIR:-/var/volatile/nwr}
 
 # The two marks that fence our blocks. They are also written out literally in
 # the awk program that removes a block: some awks -- the one on macOS, for
@@ -186,11 +189,13 @@ nwr_mkdirs() {
     mkdir -p "$NWR_QML_DIR" "$NWR_BIN_DIR" "$NWR_LIB_DIR" "$NWR_CONFIG_DIR" "$NWR_BACKUP_DIR"
 }
 
-# nwr_copy SRC DST
+# nwr_copy SRC DST — replaced atomically, so a running service can be refreshed
 nwr_copy() {
     [ -f "$1" ] || nwr_die "not found: $1"
     mkdir -p "$(dirname "$2")"
-    cp "$1" "$2"
+    tmp="$2.nwr-new"
+    cp "$1" "$tmp" || { rm -f "$tmp"; nwr_die "could not copy $1"; }
+    mv -f "$tmp" "$2"
 }
 
 # nwr_rm_dir DIR — removes the directory and what is in it

@@ -20,6 +20,7 @@ hardware.**
 - `src/carplay_music_info.h` — the public C entry point,
   `carplay_music_info_send_basic_metadata(source_id, title, album, artist)`.
 - `tests/cluster_media_export_test.cpp` — host-side unit tests.
+- `VERSION` — the feature's own version, shown in the core page's versions view.
 
 Build commands are in `../../BUILDING.md`.
 

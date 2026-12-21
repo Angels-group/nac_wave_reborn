@@ -16,7 +16,7 @@
 <SFW version="1.1">
     <service>
         <name>NacWaveRebornService</name>
-        <filepath>/usr/bin/nwr_core_service</filepath>
+        <filepath>/opt/nac_wave/bin/nwr_core_service</filepath>
         <description>NacWave Reborn core service: the state the tool's features are switched with</description>
         <interface>
             <name>continental.services.INacWaveRebornService</name>

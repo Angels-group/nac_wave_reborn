@@ -53,6 +53,17 @@ int main(void) {
           "format writes statusbar=0");
     check(nwr_state_format("statusbar", true, line, 4) == 0,
           "format refuses a buffer that is too small");
+    check(nwr_state_format("startstop", true, line, sizeof(line)) ==
+              strlen("startstop=1") && strcmp(line, "startstop=1") == 0,
+          "format writes startstop=1");
+    check(nwr_state_format("startstop", false, line, sizeof(line)) ==
+              strlen("startstop=0") && strcmp(line, "startstop=0") == 0,
+          "format writes startstop=0");
+    check(strcmp(NWR_STATE_STARTSTOP_SESSION_PATH,
+                 "/var/volatile/nwr/startstop") == 0 &&
+              strcmp(NWR_STATE_STARTSTOP_DEFAULT_PATH,
+                     "/opt/nac_wave/config/startstop") == 0,
+          "the Start-Stop state has its own pair of files");
 
     /* Parsing. */
     bool found = true;
@@ -82,6 +93,14 @@ int main(void) {
     check(nwr_state_parse("statusbar", 9, "statusbar", &found) == false &&
               found == false,
           "parse reports nothing found for a key without a value");
+    found = true;
+    check(nwr_state_parse("startstop=1\n", 12, "startstop", &found) == true &&
+              found == true,
+          "parse reads startstop=1");
+    found = true;
+    check(nwr_state_parse("statusbar=1\n", 12, "startstop", &found) == false &&
+              found == false,
+          "the two settings do not answer for each other");
 
     /* A missing file answers nothing; a written one answers. */
     found = true;
@@ -115,9 +134,31 @@ int main(void) {
               found == true,
           "the session state wins over the configured default");
 
+    /* The same rules for the Start-Stop setting, in its own files. */
+    char st_session[512];
+    char st_configured[512];
+    snprintf(st_session, sizeof(st_session), "%s/session/startstop", directory);
+    snprintf(st_configured, sizeof(st_configured), "%s/config/startstop",
+             directory);
+    check(nwr_state_write_file(st_configured, "startstop", true) == 0,
+          "the Start-Stop configured default is written");
+    check(nwr_state_read(st_session, st_configured, "startstop", &found) ==
+              true && found == true,
+          "the Start-Stop default answers when no session file exists");
+    check(nwr_state_write_file(st_session, "startstop", false) == 0,
+          "the Start-Stop session state is written");
+    check(nwr_state_read(st_session, st_configured, "startstop", &found) ==
+              false && found == true,
+          "the Start-Stop session state wins over its default");
+    check(nwr_state_read(st_session, st_configured, "statusbar", &found) ==
+              false && found == false,
+          "the Start-Stop files do not answer for the status bar");
+
     printf("%d checks, %d failed\n", checks, failures);
 
     /* Leave nothing behind. */
+    remove(st_session);
+    remove(st_configured);
     remove(session);
     remove(configured);
     rmdir(directory);

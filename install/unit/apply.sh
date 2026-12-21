@@ -5,9 +5,9 @@
 # Run as root on the unit; install.sh does it over SSH for you. The payload has
 # to be in /tmp/nwr-install (install.sh puts it there).
 #
-#     sh apply.sh --features "carplay-status-bar"   install / refresh
-#     sh apply.sh --status                          report only
-#     sh apply.sh --uninstall                       remove everything
+#     sh apply.sh --features "carplay-status-bar startstop-disable"   install / refresh
+#     sh apply.sh --status                                             report only
+#     sh apply.sh --uninstall                                          remove everything
 #
 # It is idempotent: running it again refreshes the files and leaves the marks
 # where they are. The core is always installed — it is the tool's page and the
@@ -38,6 +38,47 @@ have_feature() {
         *" $1 "*) return 0 ;;
     esac
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# Versions
+#
+# Every feature carries its own VERSION file in its source directory, and the
+# payload keeps one per feature. The unit side turns the ones that are actually
+# installed into one file the core page reads, so the page always shows the core
+# and the features that are there, each with the version the installation was
+# built from. A feature that is not installed is not in the file at all.
+# ---------------------------------------------------------------------------
+
+# The version of one feature, from the payload (or "unknown" when it is not
+# there, which should not happen for an installed feature).
+nwr_version_of() { # NAME
+    file=$NWR_PAYLOAD/versions/$1
+    if [ -f "$file" ]; then
+        tr -d '\r\n' < "$file"
+    else
+        echo "unknown"
+    fi
+}
+
+# /opt/nac_wave/config/versions — one line per entry,
+# "<key>\t<display name>\t<version>", the core first.
+nwr_versions_write() {
+    file=$NWR_CONFIG_DIR/versions
+    printf 'nwr-core\tNWR Core\t%s\n' "$(nwr_version_of nacwavereborn-core)" > "$file"
+    if have_feature carplay-status-bar; then
+        printf 'carplay-status-bar\tCarPlay status bar\t%s\n' \
+            "$(nwr_version_of carplay-status-bar)" >> "$file"
+    fi
+    if have_feature carplay-music-info; then
+        printf 'carplay-music-info\tCarPlay music info\t%s\n' \
+            "$(nwr_version_of carplay-music-info)" >> "$file"
+    fi
+    if have_feature startstop-disable; then
+        printf 'startstop-disable\tAuto disable Start-Stop\t%s\n' \
+            "$(nwr_version_of startstop-disable)" >> "$file"
+    fi
+    nwr_say "versions: $file"
 }
 
 # ---------------------------------------------------------------------------
@@ -132,7 +173,7 @@ EOF
     nwr_say "boot file: $unit"
 
     systemctl daemon-reload 2>/dev/null || true
-    if systemctl start nwr-core.service 2>/dev/null; then
+    if systemctl restart nwr-core.service 2>/dev/null; then
         nwr_say "core service started"
     else
         nwr_say "systemd did not start the service here; it will come up at the next boot,"
@@ -146,8 +187,64 @@ nwr_service_remove() {
     rm -f "$(nwr_service_unit)"
     rm -f "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-core.service"
     rm -f "$NWR_ROOT/usr/share/ovip/AppFwk/NacWaveRebornService.xml"
+    rm -f "$NWR_BIN_DIR/nwr_core_service"
     systemctl daemon-reload 2>/dev/null || true
     nwr_say "core service removed"
+}
+
+# ---------------------------------------------------------------------------
+# The Auto disable Start-Stop watcher
+# ---------------------------------------------------------------------------
+
+nwr_startstop_unit() { echo "$NWR_ROOT/etc/systemd/system/nwr-startstop.service"; }
+
+nwr_startstop_running() {
+    if systemctl is-active nwr-startstop.service >/dev/null 2>&1; then
+        return 0
+    fi
+    ps 2>/dev/null | grep -v grep | grep -q nwr_startstop_service && return 0
+    return 1
+}
+
+nwr_startstop_install() {
+    program=$NWR_BIN_DIR/nwr_startstop_service
+    unit_source=$NWR_PAYLOAD/service/nwr-startstop.service
+    if [ ! -f "$program" ] || [ ! -f "$unit_source" ]; then
+        nwr_say "the Start-Stop watcher was not built; the setting will have no effect"
+        nwr_startstop_remove
+        return 0
+    fi
+    chmod 755 "$program"
+
+    unit=$(nwr_startstop_unit)
+    mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
+    cp "$unit_source" "$unit"
+    ln -sf ../nwr-startstop.service "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-startstop.service"
+    nwr_say "Start-Stop watcher unit: $unit"
+
+    systemctl daemon-reload 2>/dev/null || true
+    if systemctl restart nwr-startstop.service 2>/dev/null; then
+        nwr_say "Start-Stop watcher started"
+    else
+        nwr_say "systemd did not start the watcher here; it will come up at the next boot,"
+        nwr_say "or start it by hand: /opt/nac_wave/bin/nwr_startstop_service &"
+    fi
+}
+
+nwr_startstop_remove() {
+    had=0
+    [ -f "$(nwr_startstop_unit)" ] && had=1
+    [ -f "$NWR_BIN_DIR/nwr_startstop_service" ] && had=1
+    systemctl stop nwr-startstop.service 2>/dev/null || true
+    systemctl disable nwr-startstop.service 2>/dev/null || true
+    rm -f "$(nwr_startstop_unit)"
+    rm -f "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-startstop.service"
+    rm -f "$NWR_BIN_DIR/nwr_startstop_service"
+    systemctl daemon-reload 2>/dev/null || true
+    if [ "$had" = 1 ]; then
+        nwr_say "Start-Stop watcher removed"
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -162,7 +259,18 @@ nwr_status() {
         echo "installed features: none"
     fi
     if [ -f "$NWR_CONFIG_DIR/statusbar" ]; then
-        echo "configured default: $(cat "$NWR_CONFIG_DIR/statusbar")"
+        echo "statusbar default: $(cat "$NWR_CONFIG_DIR/statusbar")"
+    fi
+    if [ -f "$NWR_CONFIG_DIR/startstop" ]; then
+        echo "startstop default: $(cat "$NWR_CONFIG_DIR/startstop")"
+    fi
+    if [ -f "$NWR_CONFIG_DIR/versions" ]; then
+        tab=$(printf '\t')
+        while IFS="$tab" read -r key name value; do
+            if [ -n "$name" ]; then
+                echo "version: $name $value"
+            fi
+        done < "$NWR_CONFIG_DIR/versions"
     fi
     for f in "$(nwr_statusbar_file)" "$(nwr_internet_file)"; do
         if nwr_patched "$f"; then
@@ -181,6 +289,16 @@ nwr_status() {
     else
         echo "core service: not installed"
     fi
+    if [ -f "$NWR_BIN_DIR/nwr_startstop_service" ]; then
+        echo "startstop service: installed"
+        if nwr_startstop_running; then
+            echo "startstop service: running"
+        else
+            echo "startstop service: not running"
+        fi
+    else
+        echo "startstop service: not installed"
+    fi
     echo "files: $NWR_BASE"
     echo "backups: $NWR_BACKUP_DIR"
 }
@@ -198,6 +316,11 @@ if [ "$NWR_MODE" = uninstall ]; then
     nwr_unpatch "$(nwr_statusbar_file)"
     nwr_unpatch "$(nwr_internet_file)"
     nwr_icons_remove
+    nwr_startstop_remove
+    rm -f "$NWR_SESSION_DIR/statusbar" "$NWR_SESSION_DIR/startstop"
+    rm -f "$NWR_CONFIG_DIR/features" "$NWR_CONFIG_DIR/statusbar" \
+          "$NWR_CONFIG_DIR/startstop" "$NWR_CONFIG_DIR/versions" \
+          "$NWR_BASE/version" "$NWR_LIB_DIR/carplay_music_info.so"
     nwr_service_remove
     nwr_rm_dir "$(nwr_internet_qml_dir)"
     nwr_rm_dir "$(nwr_statusbar_qml_dir)"
@@ -234,6 +357,14 @@ nwr_insert "$(nwr_internet_file)" '^[[:space:]]*//[[:space:]]*internet_6101_Butt
     "$NWR_PAYLOAD/blocks/entry.block.qml"
 nwr_icons_install
 
+# The core service is always installed: the switches on the page need it, and
+# it owns both features' state even when neither feature is chosen.
+if [ -f "$NWR_PAYLOAD/service/nwr_core_service" ]; then
+    nwr_copy "$NWR_PAYLOAD/service/nwr_core_service" "$NWR_BIN_DIR/nwr_core_service"
+else
+    nwr_say "core: the service was not in the payload"
+fi
+
 # --- the CarPlay status bar ------------------------------------------------
 
 if have_feature carplay-status-bar; then
@@ -244,13 +375,28 @@ if have_feature carplay-status-bar; then
                "$NWR_PAYLOAD"/qml/DottedSeparator.qml; do
         [ -f "$qml" ] && cp "$qml" "$(nwr_statusbar_qml_dir)/"
     done
-    nwr_copy "$NWR_PAYLOAD/service/nwr_core_service" "$NWR_BIN_DIR/nwr_core_service"
     nwr_insert "$(nwr_statusbar_file)" '^[[:space:]]*id:[[:space:]]*idScreenUILogicZ5[[:space:]]*$' \
         "$NWR_PAYLOAD/blocks/statusbar.block.qml"
 else
     nwr_say "feature: the CarPlay status bar was not chosen"
     nwr_unpatch "$(nwr_statusbar_file)"
     nwr_rm_dir "$(nwr_statusbar_qml_dir)"
+fi
+
+# --- Auto disable Start-Stop -------------------------------------------------
+
+if have_feature startstop-disable; then
+    nwr_say "feature: Auto disable Start-Stop"
+    if [ -f "$NWR_PAYLOAD/service/nwr_startstop_service" ]; then
+        nwr_copy "$NWR_PAYLOAD/service/nwr_startstop_service" "$NWR_BIN_DIR/nwr_startstop_service"
+        nwr_startstop_install
+    else
+        nwr_say "the Start-Stop watcher was not built"
+        nwr_startstop_remove
+    fi
+else
+    nwr_say "feature: Auto disable Start-Stop was not chosen"
+    nwr_startstop_remove
 fi
 
 # --- the CarPlay music feature ---------------------------------------------
@@ -270,6 +416,13 @@ if have_feature carplay-status-bar; then
 else
     echo "statusbar=0" > "$NWR_CONFIG_DIR/statusbar"
 fi
+if have_feature startstop-disable; then
+    echo "startstop=1" > "$NWR_CONFIG_DIR/startstop"
+else
+    echo "startstop=0" > "$NWR_CONFIG_DIR/startstop"
+fi
+
+nwr_versions_write
 
 nwr_service_install
 

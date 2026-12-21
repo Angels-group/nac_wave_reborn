@@ -10,6 +10,13 @@
 // cluster (the track text, for instance) has no switch of its own and so no row
 // either; it is in the list, it just has nothing to show here.
 //
+// The last row is the version: the row carries no number, only the "i" mark,
+// and tapping the row (or the mark) shows the versions view — the core and
+// every installed feature with the version the installation recorded for each,
+// so a mismatch between them can be read off the screen. The same page frame is
+// reused, with the title and the content changing, and the back arrow returns
+// from the versions to the rows.
+//
 // It is a secondary screen, so it carries the system's own way out: the back
 // arrow of the top bar, the title next to it, and the same close the stock
 // secondary screens use. Whatever shows the page decides what closing means —
@@ -24,7 +31,12 @@ SecondaryScreen {
     id: page
 
     context: "NACWAVEREBORN"
-    title: "NacWave Reborn"
+    title: page.showingVersions ? "NWR version" : "NacWave Reborn"
+
+    // The two views of the same page: the rows, and the versions the last row
+    // opens. The back arrow goes from the versions back to the rows, and only
+    // then asks the host to close the page.
+    property bool showingVersions: false
 
     // Raised when the back arrow is pressed. The host decides what to do with
     // it; the platform's own close is not used, so the page works both as a
@@ -32,6 +44,10 @@ SecondaryScreen {
     signal closeRequested()
 
     closeInterceptor: function() {
+        if (page.showingVersions) {
+            page.showingVersions = false
+            return false
+        }
         page.closeRequested()
         return false
     }
@@ -41,7 +57,6 @@ SecondaryScreen {
         id: state
     }
 
-    readonly property string versionPath: "/opt/nac_wave/version"
     readonly property string featuresPath: "/opt/nac_wave/config/features"
     readonly property int refreshInterval: 2000
 
@@ -49,7 +64,6 @@ SecondaryScreen {
     // shows right now. A feature with nothing to switch stays out of both.
     property var featureRows: []
     property var featureStates: ({})
-    property string version: ""
 
     function readFile(path) {
         var request = new XMLHttpRequest()
@@ -75,6 +89,8 @@ SecondaryScreen {
                 // A feature that is installed and has something to switch.
                 if (name === "carplay-status-bar") {
                     rows.push({ key: "statusbar", label: "CarPlay new statusbar" })
+                } else if (name === "startstop-disable") {
+                    rows.push({ key: "startstop", label: "Auto disable Start-Stop" })
                 }
             }
         }
@@ -105,15 +121,14 @@ SecondaryScreen {
         featureStates = states
     }
 
-    function readVersion() {
-        var text = readFile(versionPath)
-        version = (text === undefined) ? "" : text.replace(/[^0-9A-Za-z.+_-]/g, "")
+    function showVersions() {
+        versions.refresh()
+        page.showingVersions = true
     }
 
     Component.onCompleted: {
         page.readFeatures()
         page.refresh()
-        page.readVersion()
     }
 
     Timer {
@@ -123,10 +138,14 @@ SecondaryScreen {
         onTriggered: {
             page.readFeatures()
             page.refresh()
+            if (page.showingVersions) {
+                versions.refresh()
+            }
         }
     }
 
     Column {
+        visible: !page.showingVersions
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
@@ -146,19 +165,27 @@ SecondaryScreen {
             }
         }
 
+        // The version row carries no number: the mark opens the versions view,
+        // and so does the name itself.
         NwrSettingsRow {
             width: page.width
             label: "NWR version"
+            onClicked: page.showVersions()
 
-            Label {
-                anchors.right: parent.right
-                anchors.rightMargin: ScreenInfo.dpiPx(10)
-                anchors.verticalCenter: parent.verticalCenter
-                text: page.version
-                color: Style.prUniverseAmbiance.colortime
-                font.family: Style.prUniverseAmbiance.font1
-                font.pixelSize: Style.prUniverseAmbiance.fontSize20
+            NwrInfoButton {
+                onClicked: page.showVersions()
             }
         }
+    }
+
+    // The versions view, drawn over the same page frame: shown when the last
+    // row is opened, hidden again by the back arrow.
+    NwrVersionList {
+        id: versions
+
+        visible: page.showingVersions
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
     }
 }

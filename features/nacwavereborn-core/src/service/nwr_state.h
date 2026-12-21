@@ -1,13 +1,16 @@
 /*
  * nwr_state — the state the tool's features are switched with.
  *
- * The state is two plain text files, each one line:
+ * Each feature has two plain text files, one line each:
  *
  *     <key>=1        the feature is on
  *     <key>=0        the feature is off
  *
- *   /var/volatile/nwr/statusbar     the session state (memory only)
- *   /opt/nac_wave/config/statusbar  the configured default
+ *   /var/volatile/nwr/<key>          the session state (memory only)
+ *   /opt/nac_wave/config/<key>       the configured default
+ *
+ * For example, the CarPlay status bar uses key "statusbar" and the Start-Stop
+ * auto-disable setting uses key "startstop".
  *
  * The session state wins, the configured default is the fallback, and neither
  * file present means off. Nothing here touches the car's own storage: the
@@ -16,9 +19,9 @@
  *
  * This file is the whole of the state's format and of its rules; it needs
  * neither D-Bus nor the target, so it is unit-tested on the host. The core
- * service (nwr_core_service.c) is the only writer at runtime; the screens read
- * the same files themselves, so a feature never has to be running for its state
- * to be readable.
+ * service (nwr_core_service.c) is the only writer at runtime; the screens and
+ * feature services read the same files themselves, so a feature never has to
+ * be running for its state to be readable.
  */
 
 #ifndef NWR_STATE_H
@@ -27,12 +30,25 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* Where the two state files live on the head unit. */
-#define NWR_STATE_SESSION_PATH "/var/volatile/nwr/statusbar"
-#define NWR_STATE_DEFAULT_PATH "/opt/nac_wave/config/statusbar"
+/* Where the state files live on the head unit: one file per key under each
+ * directory. */
+#define NWR_STATE_SESSION_DIR "/var/volatile/nwr"
+#define NWR_STATE_DEFAULT_DIR "/opt/nac_wave/config"
 
-/* The key used inside them. One file, one line, one key. */
-#define NWR_STATE_KEY "statusbar"
+/* The keys used by the tool's features. */
+#define NWR_STATE_KEY_STATUSBAR "statusbar"
+#define NWR_STATE_KEY_STARTSTOP "startstop"
+
+/* Ready-made paths for the two features that have switches. */
+#define NWR_STATE_SESSION_PATH NWR_STATE_SESSION_DIR "/" NWR_STATE_KEY_STATUSBAR
+#define NWR_STATE_DEFAULT_PATH NWR_STATE_DEFAULT_DIR "/" NWR_STATE_KEY_STATUSBAR
+#define NWR_STATE_STARTSTOP_SESSION_PATH \
+    NWR_STATE_SESSION_DIR "/" NWR_STATE_KEY_STARTSTOP
+#define NWR_STATE_STARTSTOP_DEFAULT_PATH \
+    NWR_STATE_DEFAULT_DIR "/" NWR_STATE_KEY_STARTSTOP
+
+/* Kept as the CarPlay status bar's key for the original callers and tests. */
+#define NWR_STATE_KEY NWR_STATE_KEY_STATUSBAR
 
 /* Reads "<key>=1" or "<key>=0" out of a state file. Returns the value it found
  * (defaulting to false); *found tells a missing or unreadable file, or one that

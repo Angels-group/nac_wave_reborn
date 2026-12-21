@@ -11,7 +11,7 @@ been recognised.
 ```
 
 `NWR_HOST=root@192.168.1.50 ./install.sh` works too, and `--help` lists every
-option (`--all`, `--none`, `--features a,b`, `--force`, `--no-build`,
+option (`--all`, `--none`, `--features "a b"`, `--force`, `--no-build`,
 `--reboot`, `--dry-run`).
 
 ## What it needs, and what it installs by itself
@@ -39,12 +39,17 @@ of as a firmware that does not match.
    reported as unrecognised, with the option to insist with `--force`.
 2. **Choose the features.** The core is always installed: it is the tool's page
    and the state behind the switches, and without it nothing else works. The
-   features start from *all switched on*; toggling is by number.
+   choosable features are `carplay-status-bar`, `startstop-disable` (Auto
+   disable Start-Stop) and `carplay-music-info`; they start from *all switched
+   on*; toggling is by number.
 3. **Build what the target needs.** First the tools above are checked and, if
-   needed, installed; then the core service is cross-compiled with the toolchain
-   in `BUILDING.md` (`zig`, targeting `arm-linux-gnueabi.2.11` / `cortex_a9`). The linker needs the unit's own glib and gio, so they are
-   copied from the unit once and kept in `build/` (not committed). Choosing the
-   CarPlay music feature builds its library as well.
+   needed, installed; then the core service is always cross-compiled with the
+   toolchain in `BUILDING.md` (`zig`, targeting `arm-linux-gnueabi.2.11` /
+   `cortex_a9`), because the core owns the page and both settings regardless of
+   which features are chosen. Choosing `startstop-disable` builds the Start-Stop
+   watcher as well, and choosing `carplay-music-info` builds its library. The
+   linker needs the unit's own glib and gio, so they are copied from the unit
+   once and kept in `build/` (not committed).
 4. **Send the payload** to the unit's `/tmp/nwr-install`.
 5. **Run the unit side** (`install/unit/apply.sh`), which does the actual work.
 6. **Report** what is installed, what is switched on, and what is left to do (a
@@ -67,9 +72,12 @@ test below checks exactly that). A copy of every file touched is kept in
 | `INTERNET_0006SkinLogic.qml` | the Connected Apps screen: our page over it, and our entry in the row in the place of MirrorLink's button |
 | the ambiance asset sets | the entry's icon, in the three states the theme resolves from its base name |
 | `/usr/share/ovip/AppFwk/NacWaveRebornService.xml` | the descriptor that lets the platform's own service client find our core service |
-| the root filesystem's partition | `etc/systemd/system/nwr-core.service` and its `basic.target.wants` link |
+| the root filesystem's partition | `etc/systemd/system/nwr-core.service`, `etc/systemd/system/nwr-startstop.service` (when that feature is installed) and their `basic.target.wants` links |
 | `/opt/nac_wave/config/features` | what is installed (one name per line) — the page shows a row only for what is in here |
 | `/opt/nac_wave/config/statusbar` | the configured default, `statusbar=1` or `statusbar=0` — what a feature falls back to before it is switched |
+| `/opt/nac_wave/config/startstop` | the configured default for Auto disable Start-Stop, `startstop=1` or `startstop=0` |
+| `/opt/nac_wave/config/versions` | the versions the page's versions view shows: the core first, then each installed feature, one `key`/`name`/`version` line each, built from the features' own `VERSION` files |
+| `/opt/nac_wave/bin/nwr_startstop_service` | the Auto disable Start-Stop watcher, present only when that feature was chosen |
 
 The installation is **idempotent**: running it again refreshes the files and
 leaves the marks where they are. A block is inserted when its own first line is
@@ -82,14 +90,29 @@ left alone.
 The page reads `/opt/nac_wave/config/features` and shows a row **only for a
 feature that is installed and has something to switch**. Installing
 `carplay-music-info` therefore adds no row: that feature has no switch of its
-own — it is a library that feeds the cluster. A feature that is not installed
-adds no row either, so a unit where the status bar was not chosen has a page
-with just the version on it instead of a switch that would do nothing.
+own — it is a library that feeds the cluster. The two rows that can appear are
+`CarPlay new statusbar` (for `carplay-status-bar`) and `Auto disable Start-Stop`
+(for `startstop-disable`), followed by the version row, whose information mark
+opens the versions view. A feature that is not installed adds no row either, so a
+unit where neither switch feature was chosen has a page with just the version row
+on it instead of switches that would do nothing. Installed features start with
+their switch on; the switch changes the session state and a reboot returns to the
+configured default.
+
+Each feature carries a `VERSION` file in its source directory; the installation
+copies the ones it installs, with their display names, into
+`/opt/nac_wave/config/versions`. The page's versions view reads that file, and
+`--status` prints the same list, so the core and every installed feature can be
+told apart — useful when a feature was updated while the core was not.
 
 Switching is session work: the write goes to the core service, which keeps the
-state in memory and writes it to `/var/volatile/nwr/statusbar`. Nothing is
-written to the car's own storage at runtime; a reboot returns every feature to
-the configured default from the installation.
+state in memory and writes it to `/var/volatile/nwr/statusbar` or
+`/var/volatile/nwr/startstop`. Nothing is written to the car's own storage at
+runtime. The Start-Stop watcher waits out a 30 second startup grace and then
+acts on `startstop`, disables Start-Stop through the stock button signal while
+it is enabled, and keeps watching; see
+[`features/startstop-disable/docs/DESIGN_NOTES.md`](../features/startstop-disable/docs/DESIGN_NOTES.md).
+That watcher has **never been run on hardware**.
 
 ## What still has to be checked on a car
 
@@ -106,31 +129,51 @@ they matter:
    and whether this is the directory it looks in. If not, the fallback is to
    let the page write the session state itself, if this Qt build can write a
    file from QML (see the core feature's design notes).
-3. **Our components loading from beside the stock screens.** The blocks load
+3. **The Start-Stop watcher.** Its unit starts at boot, but its SensorFramework
+   path has never run on a unit: `getSockAddress` has a client gate, and the
+   bus/object names, signal IDs (`0x27` button, `0x209` status), status values
+   and timings (30 s grace, 200 ms pulse, 5 s feedback, retries and backoff)
+   all still have to be checked on a vehicle. The full list is in
+   `features/startstop-disable/docs/DESIGN_NOTES.md`. Turning the switch off
+   stops the watcher from acting; removing the feature removes its unit and
+   binary.
+4. **Our components loading from beside the stock screens.** The blocks load
    them by a sibling path (`nwr/…`), which is the safest thing the engine
    accepts, but it has not been seen on a unit.
-4. **The page shown as an overlay.** It is a secondary screen shown over the
+5. **The page shown as an overlay.** It is a secondary screen shown over the
    screen that opened it, with its own back arrow asking the host to hide it.
    If that type misbehaves outside the screen framework, registering it as a
    screen of the application that opened it is the way out.
-5. **The row's geometry.** MirrorLink is switched off imperatively by our block,
-   so the row keeps four visible slots and the neighbouring buttons do not move;
-   worth one look on a unit.
+6. **The rows' geometry and the versions view.** MirrorLink is switched off
+   imperatively by our block, so the row keeps four visible slots and the
+   neighbouring buttons do not move; with three rows on the page, check both
+   switches and that the version row's information mark is where it should be and
+   opens the versions view on a unit.
 
 ## Tests that run on a computer
 
 ```sh
 sh install/tests/patch_test.sh          # the marked-block logic: insert, idempotence, unpatch
+sh install/tests/apply_test.sh          # unit-side install, deselect, status and uninstall in a fake tree
 cc -std=c11 -Wall -Wextra -O2 features/nacwavereborn-core/src/service/nwr_state.c \
    features/nacwavereborn-core/tests/nwr_state_test.c -o /tmp/nwr_state_test && /tmp/nwr_state_test
+cc -std=c11 -Wall -Wextra -O2 features/startstop-disable/src/service/nwr_startstop_logic.c \
+   features/startstop-disable/tests/nwr_startstop_logic_test.c \
+   -o /tmp/nwr_startstop_logic_test && /tmp/nwr_startstop_logic_test
 ```
 
-The first one builds a tree of its own (no unit, nothing from the unit), runs
+`patch_test.sh` builds a tree of its own (no unit, nothing from the unit), runs
 the insert / unpatch helpers against it and checks that a block lands where the
 anchor says, that a second run changes nothing, that a file is patched once,
 that unpatching gives the file back byte for byte, that an anchor that does not
 match fails without touching the file, and that the emergency copy is kept.
-Both were run while this was written; both pass.
+`apply_test.sh` runs `apply.sh` against a fake unit tree and a stub
+`systemctl`, covering installation of both switch features, idempotence,
+deselecting each feature, `--status`, and `--uninstall` (including the watcher
+unit, binary, configured default and session state). The state test covers
+both settings' files, and the Start-Stop logic test covers startup grace,
+pulses, feedback, bounded retries, backoff, unknown status and turning the
+setting off mid-pulse. They pass on a host; none of this is a vehicle test.
 
 ## Undoing it
 
@@ -139,6 +182,8 @@ Both were run while this was written; both pass.
 ```
 
 That takes our blocks out of the two stock screens, removes our components, the
-entry's icon, the service, its descriptor and its boot file, and leaves the
-backups in place. Uninstalling on the unit itself is the same script:
+entry's icon, the services (core and Start-Stop watcher), their descriptors and
+boot files, the installed version and library, the installed features list, the
+versions file, and both configured defaults and session-state files, and leaves
+the backups in place. Uninstalling on the unit itself is the same script:
 `sh /tmp/nwr-install/unit/apply.sh --uninstall`.
