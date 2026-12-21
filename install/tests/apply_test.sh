@@ -111,6 +111,20 @@ QML
 cp "$statusbar_stock" "$tmp/original/statusbar.qml"
 cp "$internet_stock" "$tmp/original/internet.qml"
 
+# The unit's own navapp.service drop-in, which our installation must never
+# touch: the observer adds its own file beside it.
+mkdir -p "$tmp/root/etc/systemd/system/navapp.service.d"
+printf '%s\n' '[Service]' 'User=stdOVIPuser' \
+    > "$tmp/root/etc/systemd/system/navapp.service.d/restrict.conf"
+
+# The same for the multimedia service, which starts the process that owns the
+# accessory session: the tap adds a drop-in beside the stock ones.
+mkdir -p "$tmp/root/etc/systemd/system/mms.service.d"
+printf '%s\n' '[Service]' 'User=media' \
+    > "$tmp/root/etc/systemd/system/mms.service.d/restrict.conf"
+printf '%s\n' '[Service]' 'SupplementaryGroups=stdOVIP' \
+    > "$tmp/root/etc/systemd/system/mms.service.d/ovip-plugin-std.conf"
+
 # --- the fake payload ------------------------------------------------------
 
 payload=$tmp/payload
@@ -121,6 +135,7 @@ printf '1.2.3\n' > "$payload/versions/carplay-status-bar"
 printf '4.5.6\n' > "$payload/versions/carplay-music-info"
 printf '7.8.9\n' > "$payload/versions/startstop-disable"
 printf '3.3.3\n' > "$payload/versions/comfort-warmup"
+printf '2.2.2\n' > "$payload/versions/cluster-nav-mirror"
 printf '// NwrState fixture\n' > "$payload/qml/NwrState.qml"
 printf '// CarPlayStatusBar fixture\n' > "$payload/qml/CarPlayStatusBar.qml"
 printf '// TemperatureControl fixture\n' > "$payload/qml/TemperatureControl.qml"
@@ -137,6 +152,8 @@ printf '%s\n' '// >>> NWR test statusbar' '// statusbar block' \
 printf 'core binary fixture\n' > "$payload/service/nwr_core_service"
 printf 'startstop binary fixture\n' > "$payload/service/nwr_startstop_service"
 printf 'warmup binary fixture\n' > "$payload/service/nwr_warmup_service"
+printf 'cluster nav observer fixture\n' > "$payload/cluster_nav_mirror.so"
+printf 'iap2 session tap fixture\n' > "$payload/nwr_iap2_tap.so"
 printf '<SFW/>\n' > "$payload/service/NacWaveRebornService.xml"
 printf '%s\n' '[Unit]' 'Description=NacWave Reborn test watcher' \
     > "$payload/service/nwr-startstop.service"
@@ -162,7 +179,7 @@ run_apply() {
 
 # --- 1. install the switch features ---------------------------------------
 
-run_apply --features "carplay-status-bar startstop-disable comfort-warmup"
+run_apply --features "carplay-status-bar startstop-disable comfort-warmup cluster-nav-mirror"
 
 expect_file "$base/version" "the version is installed"
 check "$( [ "$(cat "$base/version")" = '9.9.9-test' ] && echo 1 || echo 0 )" \
@@ -174,6 +191,8 @@ expect_contains "$base/config/features" "^startstop-disable$" \
     "Auto disable Start-Stop is in the installed features list"
 expect_contains "$base/config/features" "^comfort-warmup$" \
     "Comfort warm-up is in the installed features list"
+expect_contains "$base/config/features" "^cluster-nav-mirror$" \
+    "the cluster navigation observer is in the installed features list"
 check "$( [ "$(cat "$base/config/statusbar")" = 'statusbar=1' ] && echo 1 || echo 0 )" \
     "the status bar configured default is 1"
 check "$( [ "$(cat "$base/config/startstop")" = 'startstop=1' ] && echo 1 || echo 0 )" \
@@ -189,6 +208,8 @@ expect_line "$base/config/versions" "$(printf 'startstop-disable\tAuto disable S
     "the versions file lists the Start-Stop watcher with its version"
 expect_line "$base/config/versions" "$(printf 'comfort-warmup\tComfort warm-up\t3.3.3')" \
     "the versions file lists the Comfort warm-up watcher with its version"
+expect_line "$base/config/versions" "$(printf 'cluster-nav-mirror\tCluster nav mirror\t2.2.2')" \
+    "the versions file lists the cluster navigation observer with its version"
 expect_no_contains "$base/config/versions" "carplay-music-info" \
     "a feature that is not installed is not in the versions file"
 check "$( [ -x "$base/bin/nwr_core_service" ] && echo 1 || echo 0 )" \
@@ -204,6 +225,32 @@ expect_file "$units/nwr-warmup.service" "the warmup unit is written"
 if [ -L "$wants/nwr-warmup.service" ]; then check 1 "the warmup unit is linked"; else check 0 "the warmup unit is linked"; fi
 expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "restart nwr-warmup.service" \
     "the warmup watcher is started or restarted"
+expect_file "$base/lib/cluster_nav_mirror.so" \
+    "the cluster navigation observer library is installed"
+expect_file "$root/etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf" \
+    "the preload drop-in is written"
+expect_contains "$root/etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/cluster_nav_mirror.so" \
+    "the drop-in preloads the observer library"
+expect_contains "$root/etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf" \
+    "CLUSTER_NAV_MIRROR_APPLY=1" \
+    "the observer's drop-in switches the apply path on"
+expect_file "$root/etc/systemd/system/navapp.service.d/restrict.conf" \
+    "the unit's own navapp drop-in is left alone"
+expect_file "$base/lib/nwr_iap2_tap.so" \
+    "the iAP2 session tap library is installed"
+expect_file "$root/etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf" \
+    "the session tap's preload drop-in is written"
+expect_contains "$root/etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/nwr_iap2_tap.so" \
+    "the session tap's drop-in preloads its library"
+expect_contains "$root/etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf" \
+    "CLUSTER_NAV_MIRROR_UPSTREAM=1" \
+    "the session tap's drop-in switches the upstream path on"
+expect_file "$root/etc/systemd/system/mms.service.d/restrict.conf" \
+    "the multimedia service's own drop-in is left alone"
+expect_file "$root/etc/systemd/system/mms.service.d/ovip-plugin-std.conf" \
+    "and so is its plugin drop-in"
 expect_file "$units/nwr-core.service" "the core service unit is written"
 expect_file "$units/nwr-startstop.service" "the watcher unit is written"
 if [ -L "$wants/nwr-core.service" ]; then check 1 "the core unit is linked"; else check 0 "the core unit is linked"; fi
@@ -250,12 +297,22 @@ check "$(printf '%s\n' "$status" | grep -qx 'warmup service: installed' && echo 
     "--status reports the warmup watcher installed"
 check "$(printf '%s\n' "$status" | grep -qxF 'version: Comfort warm-up 3.3.3' && echo 1 || echo 0)" \
     "--status reports the Comfort warm-up version"
+check "$(printf '%s\n' "$status" | grep -qx 'cluster nav observer: installed' && echo 1 || echo 0)" \
+    "--status reports the cluster nav observer installed"
+check "$(printf '%s\n' "$status" | grep -qx 'cluster nav observer: loaded by the navigation app' && echo 1 || echo 0)" \
+    "--status reports the cluster nav observer loaded"
+check "$(printf '%s\n' "$status" | grep -qx 'iAP2 session tap: installed' && echo 1 || echo 0)" \
+    "--status reports the iAP2 session tap installed"
+check "$(printf '%s\n' "$status" | grep -qx 'iAP2 session tap: loaded by the multimedia service' && echo 1 || echo 0)" \
+    "--status reports the iAP2 session tap loaded"
+check "$(printf '%s\n' "$status" | grep -qxF 'version: Cluster nav mirror 2.2.2' && echo 1 || echo 0)" \
+    "--status reports the cluster nav observer version"
 
 # --- 2. idempotence --------------------------------------------------------
 
 before_statusbar=$(cat "$statusbar_stock")
 before_internet=$(cat "$internet_stock")
-run_apply --features "carplay-status-bar startstop-disable comfort-warmup"
+run_apply --features "carplay-status-bar startstop-disable comfort-warmup cluster-nav-mirror"
 check "$( [ "$(cat "$statusbar_stock")" = "$before_statusbar" ] && echo 1 || echo 0 )" \
     "a second install leaves the status bar screen byte for byte"
 check "$( [ "$(cat "$internet_stock")" = "$before_internet" ] && echo 1 || echo 0 )" \
@@ -267,7 +324,7 @@ check "$( [ "$(grep -c '>>> NWR test entry' "$internet_stock")" = 1 ] && echo 1 
 
 # --- 3. deselect startstop-disable -----------------------------------------
 
-run_apply --features "carplay-status-bar comfort-warmup"
+run_apply --features "carplay-status-bar comfort-warmup cluster-nav-mirror"
 expect_no_line "$base/config/features" "startstop-disable" \
     "deselecting Start-Stop removes it from the installed list"
 check "$( [ "$(cat "$base/config/startstop")" = 'startstop=0' ] && echo 1 || echo 0 )" \
@@ -292,7 +349,7 @@ check "$( [ "$(cat "$base/config/warmup")" = 'warmup=1' ] && echo 1 || echo 0 )"
 
 # --- 3b. deselect comfort-warmup -------------------------------------------
 
-run_apply --features "carplay-status-bar"
+run_apply --features "carplay-status-bar cluster-nav-mirror"
 expect_no_line "$base/config/features" "comfort-warmup" \
     "deselecting Comfort warm-up removes it from the installed list"
 check "$( [ "$(cat "$base/config/warmup")" = 'warmup=0' ] && echo 1 || echo 0 )" \
@@ -307,6 +364,26 @@ expect_no_contains "$base/config/versions" "comfort-warmup" \
     "deselecting Comfort warm-up drops it from the versions file"
 expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "stop nwr-warmup.service" \
     "deselecting Comfort warm-up stops the watcher"
+
+# --- 3c. deselect cluster-nav-mirror ---------------------------------------
+
+run_apply --features "carplay-status-bar"
+expect_no_line "$base/config/features" "cluster-nav-mirror" \
+    "deselecting the cluster nav observer removes it from the installed list"
+expect_absent "$base/lib/cluster_nav_mirror.so" \
+    "deselecting the cluster nav observer removes its library"
+expect_absent "$root/etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf" \
+    "deselecting the cluster nav observer removes the preload drop-in"
+expect_file "$root/etc/systemd/system/navapp.service.d/restrict.conf" \
+    "the unit's own navapp drop-in survives the removal"
+expect_absent "$base/lib/nwr_iap2_tap.so" \
+    "deselecting the cluster nav observer removes the session tap too"
+expect_absent "$root/etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf" \
+    "and its preload drop-in"
+expect_file "$root/etc/systemd/system/mms.service.d/ovip-plugin-std.conf" \
+    "the multimedia service's own drop-ins survive"
+expect_no_contains "$base/config/versions" "cluster-nav-mirror" \
+    "deselecting the cluster nav observer drops it from the versions file"
 
 # --- 4. deselect the status bar, keep Start-Stop ---------------------------
 
@@ -348,6 +425,16 @@ check "$( [ "$(cat "$internet_stock")" = "$(cat "$tmp/original/internet.qml")" ]
 expect_absent "$base/bin/nwr_core_service" "uninstall removes the core binary"
 expect_absent "$base/bin/nwr_startstop_service" "uninstall removes the watcher binary"
 expect_absent "$base/bin/nwr_warmup_service" "uninstall removes the warmup binary"
+expect_absent "$base/lib/cluster_nav_mirror.so" "uninstall removes the cluster nav library"
+expect_absent "$root/etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf" \
+    "uninstall removes the cluster nav preload drop-in"
+expect_file "$root/etc/systemd/system/navapp.service.d/restrict.conf" \
+    "uninstall leaves the unit's own navapp drop-in"
+expect_absent "$base/lib/nwr_iap2_tap.so" "uninstall removes the iAP2 session tap"
+expect_absent "$root/etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf" \
+    "uninstall removes the session tap's preload drop-in"
+expect_file "$root/etc/systemd/system/mms.service.d/restrict.conf" \
+    "uninstall leaves the multimedia service's own drop-in"
 expect_absent "$units/nwr-core.service" "uninstall removes the core unit"
 expect_absent "$units/nwr-startstop.service" "uninstall removes the watcher unit"
 expect_absent "$units/nwr-warmup.service" "uninstall removes the warmup unit"

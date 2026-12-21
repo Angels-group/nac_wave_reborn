@@ -448,18 +448,93 @@ static void TestTimezoneOffset() {
 static void TestStartRouteGuidanceBuilder() {
   uint8_t buf[32];
   size_t n = BuildStartRouteGuidanceUpdates(0x0010, buf, sizeof(buf));
-  CHECK_EQ(n, 24u);
-  // Byte-for-byte the documented 0x5200 subscription request.
-  static const uint8_t expected[] = {0x40, 0x40, 0x00, 0x18, 0x52, 0x00, 0x00, 0x06,
+  CHECK_EQ(n, 28u);
+  // Byte-for-byte the request: the component id, then the four empty request
+  // flags (source name, supports route guidance, exit info, time-zone offset).
+  static const uint8_t expected[] = {0x40, 0x40, 0x00, 0x1C, 0x52, 0x00, 0x00, 0x06,
                                      0x00, 0x00, 0x00, 0x10, 0x00, 0x04, 0x00, 0x01,
-                                     0x00, 0x04, 0x00, 0x02, 0x00, 0x04, 0x00, 0x03};
+                                     0x00, 0x04, 0x00, 0x02, 0x00, 0x04, 0x00, 0x03,
+                                     0x00, 0x04, 0x00, 0x04};
   CHECK(n == sizeof(expected));
   CHECK(std::memcmp(buf, expected, sizeof(expected)) == 0);
   // Too small a buffer is refused, not truncated.
+  CHECK_EQ(BuildStartRouteGuidanceUpdates(0x0010, buf, 27), 0u);
   CHECK_EQ(BuildStartRouteGuidanceUpdates(0x0010, buf, 10), 0u);
   // The builder's own output parses back as a well-framed message.
   RouteGuidanceModel m;
   CHECK(m.FeedMessage(buf, n) == Iap2Status::kIgnored);  // 0x5200 is not decoded, but framed
+}
+
+static void TestManeuverDetails() {
+  RouteGuidanceModel m;
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
+                         {U8Param(rg::kState, kIap2RouteSet),
+                          U16Param(rg::kCurrentManeuverList, 2)})) == Iap2Status::kOk);
+
+  // Roundabout exit 3 (maneuver type 30) with junction geometry: one repeated
+  // angle parameter (entry 180, road 90) and one exit angle, plus the exit
+  // number string and the maneuver's description.
+  Bytes angles;
+  PutU16(&angles, 180);
+  PutU16(&angles, 90);
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceManeuverUpdate,
+                         {U16Param(rgm::kIndex, 2),
+                          U8Param(rgm::kManeuverType, 30),
+                          StrParam(rgm::kExitInfo, "12"),
+                          StrParam(rgm::kDescription, "Exit 3"),
+                          Param(rgm::kJunctionElementAngle, angles),
+                          I16Param(rgm::kJunctionElementExitAngle, -45)})) ==
+        Iap2Status::kOk);
+
+  const Iap2Maneuver* man = m.FindManeuver(2);
+  CHECK(man != nullptr);
+  CHECK(man->has_junction_elements);
+  CHECK_EQ(man->junction_element_count, 2);
+  CHECK_EQ(man->junction_elements[0], 180);
+  CHECK_EQ(man->junction_elements[1], 90);
+  CHECK(man->has_junction_exit_angle);
+  CHECK_EQ(man->junction_exit_angle, -45);
+
+  Iap2WidgetUpdate u;
+  CHECK(BuildWidgetUpdate(m, &u));
+  CHECK_EQ(u.pictogram, 5);  // roundabout
+  CHECK(u.has_roundabout_exit);
+  CHECK_EQ(u.roundabout_exit, 3);
+  CHECK(u.has_exit_info);
+  CHECK(std::strcmp(u.exit_info, "12") == 0);
+  CHECK(u.has_maneuver_description);
+  CHECK(std::strcmp(u.maneuver_description, "Exit 3") == 0);
+  CHECK(u.has_junction);
+  CHECK_EQ(u.junction_element_count, 2);
+  CHECK_EQ(u.junction_elements[1], 90);
+  CHECK(u.has_junction_exit_angle);
+  CHECK_EQ(u.junction_exit_angle, -45);
+
+  // A maneuver that is not a roundabout exit carries no exit number.
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceManeuverUpdate,
+                         {U16Param(rgm::kIndex, 3), U8Param(rgm::kManeuverType, 1)})) ==
+        Iap2Status::kOk);
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
+                         {U8Param(rg::kState, kIap2RouteSet),
+                          U16Param(rg::kCurrentManeuverList, 3)})) == Iap2Status::kOk);
+  Iap2WidgetUpdate u2;
+  CHECK(BuildWidgetUpdate(m, &u2));
+  CHECK(!u2.has_roundabout_exit);
+  CHECK(!u2.has_junction);
+
+  // An odd-length junction-angle array is a structural error, so nothing of
+  // that message is merged.
+  RouteGuidanceModel m2;
+  CHECK(Feed(&m2, Message(kIap2RouteGuidanceUpdate, {U8Param(rg::kState, kIap2RouteSet)})) ==
+        Iap2Status::kOk);
+  CHECK(Feed(&m2, Message(kIap2RouteGuidanceManeuverUpdate,
+                          {U16Param(rgm::kIndex, 1), U8Param(rgm::kManeuverType, 1),
+                           Param(rgm::kJunctionElementAngle, Bytes{0x00, 0x01, 0x02})})) ==
+        Iap2Status::kMalformed);
+  CHECK(m2.FindManeuver(1) == nullptr);
+
+  // The maneuver-state enumeration includes Initial.
+  CHECK_EQ((int)kIap2ManeuverInitial, 1);
 }
 
 // --- control-message reassembly ----------------------------------------
@@ -589,6 +664,7 @@ int main() {
   TestCurrentManeuverListIsAuthoritative();
   TestTimezoneOffset();
   TestStartRouteGuidanceBuilder();
+  TestManeuverDetails();
   TestAssembler();
   TestLaneClassification();
   TestBuildLaneTypes();

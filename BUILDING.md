@@ -378,16 +378,81 @@ design notes. It compiles for the target but **has never been run on hardware**;
 the signal ids, the coolant encoding and the climate commands are hypotheses for
 this firmware.
 
+## Building `cluster-nav-mirror`'s observer
+
+The cluster navigation observer is a shared library the navigation application
+loads through `LD_PRELOAD`. It links the unit's own glib (it reports through
+glib's logging), so it is built the same way as the services above:
+
+```sh
+zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+  $(pkg-config --cflags glib-2.0) \
+  features/cluster-nav-mirror/src/cluster_nav_mirror.cpp \
+  features/cluster-nav-mirror/src/iap2_route_guidance.cpp \
+  -Larm_libs -lglib-2.0 -o cluster_nav_mirror.so
+```
+
+`install.sh` builds it only when `cluster-nav-mirror` is chosen, and the unit
+side puts it in `/opt/nac_wave/lib` and loads it into the navigation app with a
+drop-in for the unit's own `navapp.service` (the stock unit file is never
+touched). The iAP2 decoder is plain C++ with no dependencies and is exercised
+on the host by its own test:
+
+```sh
+c++ -std=c++17 -Wall -Wextra -O2 \
+  features/cluster-nav-mirror/src/iap2_route_guidance.cpp \
+  features/cluster-nav-mirror/tests/iap2_route_guidance_test.cpp \
+  -o /tmp/iap2_rg_test && /tmp/iap2_rg_test
+```
+
+It applies nothing by default; `CLUSTER_NAV_MIRROR_APPLY=1` (and
+`CLUSTER_NAV_MIRROR_APPLY_LANES=1` for the lane strip) switches the apply path
+on. It compiles for the target but **has never been run on hardware**.
+
+The feature's other half is a second library, the session tap, which the
+process that owns the phone's USB link loads. It needs nothing but libc, so it
+builds without the unit's libraries:
+
+```sh
+zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+  features/cluster-nav-mirror/src/iap2_tap.cpp \
+  features/cluster-nav-mirror/src/iap2_link.cpp \
+  features/cluster-nav-mirror/src/iap2_route_guidance.cpp \
+  -o nwr_iap2_tap.so
+```
+
+`install.sh` builds both when `cluster-nav-mirror` is chosen; the unit side
+puts them in `/opt/nac_wave/lib` and loads the tap with a drop-in for the
+multimedia service, whose children inherit the environment (see
+`install/README.md`). The link layer, the identification rewrite and the
+subscription have their own host test as well:
+
+```sh
+c++ -std=c++17 -Wall -Wextra -O2 \
+  features/cluster-nav-mirror/src/iap2_link.cpp \
+  features/cluster-nav-mirror/tests/iap2_link_test.cpp \
+  -o /tmp/iap2_link_test && /tmp/iap2_link_test
+```
+
+The tap watches the link by default; `CLUSTER_NAV_MIRROR_UPSTREAM=1` also makes
+it declare the route-guidance component and subscribe, and the installation
+sets that in the drop-in, because the feature cannot do anything at all without
+it. It compiles for the target but **has never been run on hardware** either,
+and may not work — see `install/README.md`, "Trying it on a car".
+
 ## Feature versions
 
 Every feature carries its own `VERSION` file in its directory — the core
 (`features/nacwavereborn-core/VERSION`), the status bar, the music feature, the
-Start-Stop watcher and the Comfort warm-up watcher. The installer copies the one
-belonging to each feature it installs, with the feature's display name, into
-`/opt/nac_wave/config/versions`; the core page's versions view reads that file.
-Nothing else has to know the numbers, so a feature can be versioned on its own
-without touching the core: bump its `VERSION`, and the next installation records
-it. A feature that is not installed is not in the file.
+Start-Stop watcher, the Comfort warm-up watcher and the cluster navigation
+observer. The installer copies the one belonging to each feature it installs,
+with the feature's display name, into `/opt/nac_wave/config/versions`; the core
+page's versions view reads that file. Nothing else has to know the numbers, so a
+feature can be versioned on its own without touching the core: bump its
+`VERSION`, and the next installation records it. A feature that is not installed
+is not in the file. A feature that has no switch of its own — the music feature
+and the cluster navigation observer — still appears there: the versions view
+lists what is installed, not what is switchable.
 
 ## What we have NOT verified yet
 

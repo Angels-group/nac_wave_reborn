@@ -85,6 +85,7 @@
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -94,6 +95,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -102,7 +104,11 @@
 
 #include <glib.h>
 
+#include "iap2_peer.h"
 #include "iap2_route_guidance.h"
+
+// Part of the library's public C API, defined at the bottom of this file.
+extern "C" void cluster_nav_mirror_submit_iap2(const uint8_t *data, size_t len);
 
 namespace cluster_nav_mirror {
 
@@ -574,12 +580,120 @@ static void ApplyLaneGuidance(const uint8_t *lane_types, size_t count) {
   dealloc_fn(header, 4, 4);
 }
 
+// ---------------------------------------------------------------------
+// The input half: the phone's Route Guidance, as the session process sends
+// it.
+//
+// The two halves of this feature live in two processes. The session process
+// (the one that owns the USB link) is the only place the phone's guidance can
+// be seen, and the navigation process is the only place the cluster's widget
+// can be driven — so the two talk over one datagram socket, carrying whole
+// control messages in one direction and nothing in the other. The socket is
+// abstract on Linux: no file, no NAND write, nothing to clean up.
+//
+// Nothing here is required for the feature to be loaded: with no session
+// process sending anything, the socket simply stays empty.
+// ---------------------------------------------------------------------
+
+static int g_peer_socket = -1;
+static std::atomic<bool> g_guidance_stopped{false};
+static bool g_widget_driven = false;
+
+static void StartIap2Peer() {
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    g_diag.Err("no socket for the iAP2 hand-off: %s", strerror(errno));
+    return;
+  }
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+#ifdef __linux__
+  addr.sun_path[0] = '\0';
+  snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "%s", kIap2PeerSocketName);
+  const socklen_t alen = static_cast<socklen_t>(
+      offsetof(struct sockaddr_un, sun_path) + 1 + strlen(kIap2PeerSocketName));
+#else
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/%s.sock", kIap2PeerSocketName);
+  const socklen_t alen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) +
+                                                strlen(addr.sun_path) + 1);
+#endif
+  if (bind(fd, reinterpret_cast<struct sockaddr *>(&addr), alen) != 0) {
+    g_diag.Err("could not bind the iAP2 hand-off: %s", strerror(errno));
+    close(fd);
+    return;
+  }
+  const int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  g_peer_socket = fd;
+  g_diag.State("listening for the phone's Route Guidance on the iAP2 hand-off");
+}
+
+// Takes everything the session process has sent since the last tick. A
+// datagram is one whole control message; StopRouteGuidanceUpdates means the
+// session is gone and whatever we drove must stop being shown.
+static void DrainIap2Peer() {
+  if (g_peer_socket < 0) return;
+  for (;;) {
+    uint8_t buffer[4096];
+    const ssize_t n = recv(g_peer_socket, buffer, sizeof(buffer), 0);
+    if (n <= 0) break;
+    if (n < 6) continue;
+    const uint16_t id = static_cast<uint16_t>((buffer[4] << 8) | buffer[5]);
+    if (id == kIap2PeerGuidanceStopped) {
+      g_guidance_stopped.store(true, std::memory_order_release);
+      continue;
+    }
+    cluster_nav_mirror_submit_iap2(buffer, static_cast<size_t>(n));
+  }
+}
+
+// Puts the widget back to showing nothing, for when the phone's guidance ends
+// or its session goes away.
+//
+// It cannot restore what the stock navigation logic last put there: those are
+// Qt values the stock code builds on its own stack for the call, so they are
+// gone by the time anyone could replay them. It hides what we drove instead —
+// and if the stock logic is navigating, its very next update restores every
+// field by itself, which is why hiding is enough.
+static void ClearWidget() {
+  void *proxy = g_live_proxy.load(std::memory_order_acquire);
+  if (proxy == nullptr) return;
+  using Scalar1Fn = void (*)(void *, uint32_t);
+  using VoidFn = void (*)(void *);
+  static Scalar1Fn set_detailed_visibility = nullptr;
+  static Scalar1Fn set_lane_visibility = nullptr;
+  static VoidFn send_fn = nullptr;
+  static bool resolved = false;
+  if (!resolved) {
+    resolved = true;
+    set_detailed_visibility = reinterpret_cast<Scalar1Fn>(ResolveNext(
+        "_ZN22CNavExportDisplayProxy32setDetailedInstructionVisibilityEN17INavExportDisplay11EVisibilityE"));
+    set_lane_visibility = reinterpret_cast<Scalar1Fn>(ResolveNext(
+        "_ZN22CNavExportDisplayProxy25setLaneGuidanceVisibilityEN17INavExportDisplay11EVisibilityE"));
+    send_fn = reinterpret_cast<VoidFn>(ResolveNext("_ZN22CNavExportDisplayProxy4sendEv"));
+  }
+  const uint32_t kHide = 1;  // EVisibility: 0 shows, 1 hides
+  if (set_detailed_visibility != nullptr) set_detailed_visibility(proxy, kHide);
+  if (set_lane_visibility != nullptr) set_lane_visibility(proxy, kHide);
+  if (send_fn != nullptr) send_fn(proxy);
+  g_diag.State("the phone's guidance ended: the maneuver widget was told to show nothing");
+}
+
 // The 300 ms GLib timer: applies a newly decoded phone maneuver (if apply is
 // enabled and the generation changed) and flushes observed changes. No file
 // I/O at all.
 static long g_applied_generation = -1;
 
 static gboolean OnTimerTick(gpointer /*user_data*/) {
+  // Whatever the session process has handed over since the last tick: the
+  // phone's guidance messages, and a note when its session went away.
+  DrainIap2Peer();
+  if (g_guidance_stopped.exchange(false) && g_widget_driven) {
+    ClearWidget();
+    g_widget_driven = false;
+  }
+
   if (g_apply_enabled) {
     long gen = g_iap2_generation.load(std::memory_order_acquire);
     if (gen != g_applied_iap2_generation) {
@@ -602,9 +716,15 @@ static gboolean OnTimerTick(gpointer /*user_data*/) {
                      u.has_instruction_distance ? u.instruction_distance_m : 0,
                      u.has_street_name ? u.street_name : "", lane_count);
         ApplyWidgetUpdate(u);
+        g_widget_driven = true;
         if (g_apply_lanes_enabled && lane_count > 0) {
           ApplyLaneGuidance(lane_types, lane_count);
         }
+      } else if (g_widget_driven) {
+        // The phone has no route to show any more (it ended it, arrived, or
+        // is only rerouting): take our maneuver back off the widget.
+        ClearWidget();
+        g_widget_driven = false;
       }
     }
   }
@@ -662,6 +782,10 @@ CNavExportDisplayProxy::CNavExportDisplayProxy(ISensorFramework &sensors,
   long pid = getpid();
   g_diag.State("navigation proxy constructed %p, thread %ld%s (pid %ld)",
                (void *)this, tid, tid == pid ? " = main thread" : "", pid);
+
+  // Listen for the phone's Route Guidance. The session process that owns the
+  // USB link is a different process, so this is where the two meet.
+  StartIap2Peer();
 
   static std::atomic<bool> timer_armed{false};
   if (timer_armed.exchange(true)) return;
@@ -873,6 +997,17 @@ void *_ZN22CNavExportDisplayProxyC1ER16ISensorFrameworkR20IApplicationSettings(
 // NAND-safe by construction: no file is touched. Thread-safe to call from
 // another thread than the nav event loop.
 // ---------------------------------------------------------------------
+// ---------------------------------------------------------------------
+// Public entry point for a second consumer of the observed values: it is
+// called once per changed field with the method id and its two raw
+// arguments, on the timer's thread. Registering one is optional — the
+// observer works without it — and nothing here is ever required for the
+// cluster to keep working.
+// ---------------------------------------------------------------------
+void cluster_nav_mirror_set_sink(void (*sink)(int method_id, uint32_t arg0, uint32_t arg1)) {
+  cluster_nav_mirror::g_sink = sink;
+}
+
 void cluster_nav_mirror_submit_maneuver(uint32_t instruction_pictogram,
                                         uint32_t instruction_distance,
                                         uint32_t detailed_pictogram,

@@ -25,12 +25,33 @@ rooted NAC.
   is a strict, allocation-free parser for the phone's RouteGuidance
   messages (0x5201 / 0x5202 / 0x5204) with host-side unit tests
   (`tests/`). It also maps each phone maneuver type onto the cluster
-  widget's own pictogram.
-- **Applying a decoded maneuver to the widget is implemented, but OFF by
-  default.** Set `CLUSTER_NAV_MIRROR_APPLY=1` to let phone maneuvers drive
-  the native widget through the real display-proxy setters; without it a
-  plain `LD_PRELOAD` only observes and never changes what the cluster
-  shows. See `docs/DESIGN_NOTES.md`.
+  widget's own pictogram, derives a roundabout's exit number from the
+  maneuver type, and carries the maneuver's junction geometry and its
+  highway exit string. Its `StartRouteGuidanceUpdates` (0x5200) request asks
+  the phone for everything it uses, including the destination time-zone
+  offset.
+- **The iAP2 link layer** (`src/iap2_link.{h,cpp}`) turns what an observer of
+  the accessory session's USB HID endpoint sees — 0xFF 0x5A link packets —
+  back into the control stream the decoder reads, and it builds the two
+  messages the feature needs in the other direction: the identification
+  declaration that makes the phone willing to send Route Guidance, and the
+  subscription that starts it. Host-tested like the decoder.
+- **The session tap** (`src/iap2_tap.cpp`) is the second library: an
+  `LD_PRELOAD` for the process that owns the accessory session. It watches
+  the USB link, hands the phone's guidance to the navigation process over a
+  datagram socket, and — only with `CLUSTER_NAV_MIRROR_UPSTREAM=1` — adds
+  the declaration and the subscription to the session's own outgoing
+  packets.
+- **Two processes, one socket.** The process that can see the phone's
+  guidance cannot drive the cluster's widget, and the one that can drive it
+  cannot see the USB link, so the two halves meet on an abstract (disk-free)
+  datagram socket that carries whole control messages one way and nothing
+  the other.
+- **Applying a decoded maneuver to the widget is implemented, and the
+  installation switches it on.** `CLUSTER_NAV_MIRROR_APPLY=1` lets phone
+  maneuvers drive the native widget through the real display-proxy setters;
+  with it removed, the library only observes and never changes what the
+  cluster shows. See `docs/DESIGN_NOTES.md`.
 - **NAND-safe:** no control file and no log file — maneuvers come in
   through the in-memory API, diagnostics go to stderr / an opt-in localhost
   UDP socket. Wave 2's NAND must not take runtime writes.
@@ -90,23 +111,83 @@ needs the target's own glib, not the host's) is in `../BUILDING.md`.
 
 ## What's not done
 
+- **The last mile of the input path, which is a car-only step.** The tap is
+  written, the protocol work under it is unit-tested, and the wiring is in
+  the installation — but nothing in this repository has run on a NAC, and
+  two things can only be settled there: whether the phone actually emits
+  Route Guidance for the app in use, and whether the identification rewrite
+  and the subscription (`CLUSTER_NAV_MIRROR_UPSTREAM=1`) are accepted by a
+  real session. Both that step and the apply path are switched on by the
+  installation, because a feature that has to be switched on by hand cannot be
+  judged at all — and either can be switched off again by deleting one line
+  from its drop-in. See `docs/DESIGN_NOTES.md` for what is known and what is
+  assumed.
 - No transport to an actual second screen. `g_sink` in `Flush()` is a hook
   point for a future component (video encoding plus a USB/network link to
   a cluster display), not an implementation.
-- No CarPlay *transport* yet: the iAP2 Route Guidance message format is
-  decoded (see above), but the hook that taps those messages out of the
-  head unit's iAP2 stack, and the video side (a CarPlay stream plus a
-  hardware decoder), are separate larger pieces not started here.
+- The video side of the CarPlay work (a second stream plus a hardware
+  decoder) is a separate, larger piece: `features/carplay-cluster-video`.
 - Lane guidance's direction semantics are cross-checked against open
   PSA/NAC CAN work except for the two U-turn rows, which that work also
   records as its least-certain part (see `docs/DESIGN_NOTES.md`); lane
   application therefore stays behind `CLUSTER_NAV_MIRROR_APPLY_LANES=1`
   until confirmed on hardware.
-- No install/uninstall scripts, systemd units, or `LD_PRELOAD` wiring.
-  This repository holds only the library's source code so far; deploying
-  it onto a NAC (the shared preload list, the systemd unit) is a separate
-  piece, not written yet.
+- Driving side and navigation status are decoded but not applied: the
+  values the cluster's own enum expects are not confirmed (the maneuver
+  pictogram already carries the side where it matters).
 - No testing on real hardware of any kind.
+
+## Installing
+
+Choose `cluster-nav-mirror` in `./install.sh` (it is on by default) or pass it
+with `--features`. Two libraries are installed, one per process, because the
+two halves of the feature live in different ones:
+
+- `/opt/nac_wave/lib/cluster_nav_mirror.so`, loaded into the unit's own
+  navigation application through a drop-in for its systemd unit
+  (`navapp.service.d/10-nwr-cluster-nav-mirror.conf`). This is the half that
+  owns the cluster's maneuver widget and receives the phone's guidance.
+- `/opt/nac_wave/lib/nwr_iap2_tap.so`, loaded into the process that owns the
+  accessory session — the one that talks USB to the phone. That process is
+  started by the multimedia service, so the tap is loaded through a drop-in
+  for *that* unit (`mms.service.d/10-nwr-iap2-tap.conf`), whose environment
+  its children inherit. This is the half that can see the phone.
+
+The stock unit files and the units' own drop-ins are never touched, and
+deselecting the feature removes only our two libraries and our two drop-ins.
+
+**The installation switches the feature on, and it may not work.** Nothing in
+this repository has run on a NAC: the two drop-ins set
+
+| variable | on which drop-in | what it does |
+|---|---|---|
+| `CLUSTER_NAV_MIRROR_UPSTREAM=1` | `mms.service.d` | the tap declares the route-guidance component and sends the subscription — without it the phone never sends anything |
+| `CLUSTER_NAV_MIRROR_APPLY=1` | `navapp.service.d` | a decoded phone maneuver drives the cluster's maneuver widget — without it nothing is shown |
+
+because a feature that has to be switched on by hand cannot be judged at all.
+`CLUSTER_NAV_MIRROR_APPLY_LANES=1` would drive the lane strip as well; it is
+left out, because two of its rows (the U-turns) rest on one inferred step in
+the stock lane tables. Removing a line, or the whole file, switches that part
+back off; the stock unit files and the units' own drop-ins are never touched.
+
+Two things can only be settled on the vehicle: whether the phone emits Route
+Guidance for the navigation app in use, and whether its session accepts what
+the tap adds to the car's identification. What to look at when nothing shows
+up — the log lines each half writes, what each one means, and how to get back
+to stock over SSH — is in `install/README.md`, under "Trying it on a car".
+
+One risk is worth stating plainly: `CLUSTER_NAV_MIRROR_UPSTREAM` is the only
+step that changes what the car tells the phone. It never adds a link packet —
+the declaration grows inside the identification packet and the subscription is
+appended at a message boundary — so the session's own sequence numbers are not
+disturbed; what changes is the content the phone has to accept.
+
+The multimedia service and the navigation application have to be restarted (a
+reboot) for any of it to take effect.
+
+The feature has no switch on the core page — there is nothing to switch at
+runtime — but its version appears in the core page's versions view like every
+other installed feature.
 
 ## Contributing
 

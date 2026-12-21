@@ -62,7 +62,7 @@ NWR_REBOOT=0
 NWR_DRY=0
 
 CORE=core
-KNOWN_FEATURES="carplay-status-bar startstop-disable comfort-warmup carplay-music-info"
+KNOWN_FEATURES="carplay-status-bar startstop-disable comfort-warmup carplay-music-info cluster-nav-mirror"
 
 say() { echo "[NWR] $*"; }
 die() { echo "[NWR] ERROR: $*" >&2; exit 1; }
@@ -194,6 +194,7 @@ feature_title() {
         startstop-disable) echo "Auto disable Start-Stop whenever the car re-enables it" ;;
         comfort-warmup) echo "Comfort warm-up: keep the cabin from blowing cold air while the engine warms" ;;
         carplay-music-info) echo "the track title/album/artist on the cluster  [library only: nothing calls it yet]" ;;
+        cluster-nav-mirror) echo "the phone's turn-by-turn on the cluster  [two libraries, switched on; never tried on a unit]" ;;
         *) echo "$1" ;;
     esac
 }
@@ -278,6 +279,13 @@ need_startstop() {
 need_warmup() {
     for f in $NWR_FEATURES; do
         [ "$f" = comfort-warmup ] && return 0
+    done
+    return 1
+}
+
+need_cluster_nav() {
+    for f in $NWR_FEATURES; do
+        [ "$f" = cluster-nav-mirror ] && return 0
     done
     return 1
 }
@@ -423,6 +431,26 @@ else
         say "built $BUILD_DIR/nwr_warmup_service"
     fi
 
+    if need_cluster_nav; then
+        say "building the cluster navigation observer ..."
+        # shellcheck disable=SC2086
+        zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+            $GLIB_CFLAGS \
+            "$HERE/features/cluster-nav-mirror/src/cluster_nav_mirror.cpp" \
+            "$HERE/features/cluster-nav-mirror/src/iap2_route_guidance.cpp" \
+            -L"$LIBS" -lglib-2.0 \
+            -o "$BUILD_DIR/cluster_nav_mirror.so"
+        say "built $BUILD_DIR/cluster_nav_mirror.so"
+
+        say "building the iAP2 session tap ..."
+        zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+            "$HERE/features/cluster-nav-mirror/src/iap2_tap.cpp" \
+            "$HERE/features/cluster-nav-mirror/src/iap2_link.cpp" \
+            "$HERE/features/cluster-nav-mirror/src/iap2_route_guidance.cpp" \
+            -o "$BUILD_DIR/nwr_iap2_tap.so"
+        say "built $BUILD_DIR/nwr_iap2_tap.so"
+    fi
+
     if need_music_info; then
         say "building the CarPlay music feature ..."
         # shellcheck disable=SC2086
@@ -467,6 +495,7 @@ pack() {
     cp "$HERE"/features/carplay-music-info/VERSION "$STAGE/versions/carplay-music-info"
     cp "$HERE"/features/startstop-disable/VERSION "$STAGE/versions/startstop-disable"
     cp "$HERE"/features/comfort-warmup/VERSION "$STAGE/versions/comfort-warmup"
+    cp "$HERE"/features/cluster-nav-mirror/VERSION "$STAGE/versions/cluster-nav-mirror"
     cp "$HERE"/features/carplay-status-bar/install/statusbar.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/page-overlay.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/entry.block.qml "$STAGE/blocks/"
@@ -485,6 +514,12 @@ pack() {
     fi
     if [ -f "$BUILD_DIR/carplay_music_info.so" ]; then
         cp "$BUILD_DIR/carplay_music_info.so" "$STAGE/lib-carplay_music_info.so"
+    fi
+    if need_cluster_nav && [ -f "$BUILD_DIR/cluster_nav_mirror.so" ]; then
+        cp "$BUILD_DIR/cluster_nav_mirror.so" "$STAGE/cluster_nav_mirror.so"
+    fi
+    if need_cluster_nav && [ -f "$BUILD_DIR/nwr_iap2_tap.so" ]; then
+        cp "$BUILD_DIR/nwr_iap2_tap.so" "$STAGE/nwr_iap2_tap.so"
     fi
 
     (cd "$STAGE" && tar -cf - .) | gzip -9 > "$BUILD_DIR/payload.tar.gz"

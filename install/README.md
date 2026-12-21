@@ -40,18 +40,19 @@ of as a firmware that does not match.
 2. **Choose the features.** The core is always installed: it is the tool's page
    and the state behind the switches, and without it nothing else works. The
    choosable features are `carplay-status-bar`, `startstop-disable` (Auto
-   disable Start-Stop), `comfort-warmup` (Comfort warm-up) and
-   `carplay-music-info`; they start from *all switched on*; toggling is by
-   number.
+   disable Start-Stop), `comfort-warmup` (Comfort warm-up), `carplay-music-info`
+   and `cluster-nav-mirror` (the cluster navigation observer); they start from
+   *all switched on*; toggling is by number.
 3. **Build what the target needs.** First the tools above are checked and, if
    needed, installed; then the core service is always cross-compiled with the
    toolchain in `BUILDING.md` (`zig`, targeting `arm-linux-gnueabi.2.11` /
    `cortex_a9`), because the core owns the page and every setting regardless of
    which features are chosen. Choosing `startstop-disable` builds the
-   Start-Stop watcher as well, choosing `comfort-warmup` builds the Comfort
-   warm-up watcher, and choosing `carplay-music-info` builds its library. The
-   linker needs the unit's own glib and gio, so they are copied from the unit
-   once and kept in `build/` (not committed).
+   Start-Stop watcher as well, `comfort-warmup` the Comfort warm-up watcher,
+   `carplay-music-info` its library and `cluster-nav-mirror` both of its
+   libraries — the observer and the session tap. The observer's linker needs
+   the unit's own glib, so it is copied from the unit once and kept in
+   `build/` (not committed); the tap needs nothing but libc.
 4. **Send the payload** to the unit's `/tmp/nwr-install`.
 5. **Run the unit side** (`install/unit/apply.sh`), which does the actual work.
 6. **Report** what is installed, what is switched on, and what is left to do (a
@@ -82,6 +83,10 @@ test below checks exactly that). A copy of every file touched is kept in
 | `/opt/nac_wave/config/versions` | the versions the page's versions view shows: the core first, then each installed feature, one `key`/`name`/`version` line each, built from the features' own `VERSION` files |
 | `/opt/nac_wave/bin/nwr_startstop_service` | the Auto disable Start-Stop watcher, present only when that feature was chosen |
 | `/opt/nac_wave/bin/nwr_warmup_service` | the Comfort warm-up watcher, present only when that feature was chosen |
+| `/opt/nac_wave/lib/cluster_nav_mirror.so` | the cluster navigation observer, present only when that feature was chosen |
+| `/opt/nac_wave/lib/nwr_iap2_tap.so` | the iAP2 session tap, present only when that feature was chosen |
+| the root filesystem's partition | `etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf` — the drop-in that loads the observer into the unit's own navigation app; the unit's own drop-ins in that directory are never touched |
+| the root filesystem's partition | `etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf` — the drop-in that loads the tap into the process the multimedia service starts (the one that owns the phone's USB link); the unit's own drop-ins in that directory are never touched |
 
 The installation is **idempotent**: running it again refreshes the files and
 leaves the marks where they are. A block is inserted when its own first line is
@@ -108,7 +113,10 @@ Each feature carries a `VERSION` file in its source directory; the installation
 copies the ones it installs, with their display names, into
 `/opt/nac_wave/config/versions`. The page's versions view reads that file, and
 `--status` prints the same list, so the core and every installed feature can be
-told apart — useful when a feature was updated while the core was not.
+told apart — useful when a feature was updated while the core was not. A feature
+with nothing to switch — the music feature and the cluster navigation observer —
+appears there too: the versions view lists what is installed, not what is
+switchable.
 
 Switching is session work: the write goes to the core service, which keeps the
 state in memory and writes it to `/var/volatile/nwr/statusbar` or
@@ -151,18 +159,104 @@ they matter:
    cabin setpoint encoding, and how the car's own AQS / anti-fogging behaviour
    coexists with it. The full list is in
    `features/comfort-warmup/docs/DESIGN_NOTES.md`.
-5. **Our components loading from beside the stock screens.** The blocks load
+5. **The cluster navigation observer and the iAP2 session tap.** Two
+   libraries, two drop-ins, neither ever tried on a unit: whether the drop-ins'
+   `LD_PRELOAD` reaches the navigation app and the multimedia service's
+   session process, whether each process loads its library at all, and whether
+   the observer's view of the app's own calls matches reality all have to be
+   checked. On top of that, the input path has a last mile that only a car can
+   settle: whether the phone emits Route Guidance for the navigation app in
+   use, and whether a real session accepts the enlarged identification and the
+   appended subscription. The installation switches both that step
+   (`CLUSTER_NAV_MIRROR_UPSTREAM=1`) and the apply path
+   (`CLUSTER_NAV_MIRROR_APPLY=1`) on, so a fresh installation is expected to
+   try rather than to stay silent; "Trying it on a car" below says what to read
+   when nothing shows up. The full list is in
+   `features/cluster-nav-mirror/docs/DESIGN_NOTES.md`.
+6. **Our components loading from beside the stock screens.** The blocks load
    them by a sibling path (`nwr/…`), which is the safest thing the engine
    accepts, but it has not been seen on a unit.
-6. **The page shown as an overlay.** It is a secondary screen shown over the
+7. **The page shown as an overlay.** It is a secondary screen shown over the
    screen that opened it, with its own back arrow asking the host to hide it.
    If that type misbehaves outside the screen framework, registering it as a
    screen of the application that opened it is the way out.
-7. **The rows' geometry and the versions view.** MirrorLink is switched off
+8. **The rows' geometry and the versions view.** MirrorLink is switched off
    imperatively by our block, so the row keeps four visible slots and the
    neighbouring buttons do not move; with three rows on the page, check both
    switches and that the version row's information mark is where it should be and
    opens the versions view on a unit.
+
+## Trying it on a car
+
+**Nothing in this repository has ever run on a NAC, and the CarPlay half may
+simply not work.** The installation switches the feature on, because a feature
+that has to be switched on by hand cannot be judged at all, but two things
+about it can only be settled on the vehicle: whether the phone emits Route
+Guidance for the navigation app in use, and whether its session accepts what
+the tap adds to the car's own identification. Both are described in
+`features/cluster-nav-mirror/docs/DESIGN_NOTES.md`.
+
+What the installation turns on, and where:
+
+| variable | drop-in | what it does |
+|---|---|---|
+| `CLUSTER_NAV_MIRROR_UPSTREAM=1` | `mms.service.d/10-nwr-iap2-tap.conf` | the tap declares the route-guidance component and sends the subscription — without it the phone never sends anything |
+| `CLUSTER_NAV_MIRROR_APPLY=1` | `navapp.service.d/10-nwr-cluster-nav-mirror.conf` | a decoded phone maneuver drives the cluster's maneuver widget — without it nothing is shown |
+
+(`CLUSTER_NAV_MIRROR_APPLY_LANES=1` would drive the lane strip as well and is
+left out: two of its rows rest on one inferred step in the stock lane tables.)
+
+### If it does not work
+
+Both libraries say what they see, so a car tells you which step failed instead
+of leaving you guessing. The tap writes to the multimedia service's log and
+the observer to the navigation application's:
+
+```sh
+journalctl -u mms        | grep nwr-iap2      # the session side
+journalctl -u navapp     | grep -i nwr         # the navigation side
+```
+
+| line | what it means |
+|---|---|
+| `watching the accessory session …` | the tap was loaded into the process that owns the USB link |
+| `the accessory link is live; reassembling it` | the tap is really seeing the iAP2 stream |
+| `the identification now declares the route-guidance component and the subscription has been sent` | the car has asked for guidance |
+| `the identification already declares a route-guidance component …` | the car already declares one, so the tap deliberately adds nothing |
+| `the phone is sending Route Guidance: forwarding it …` | **the phone answers** — the one thing that cannot be known in advance |
+| `listening for the phone's Route Guidance on the iAP2 hand-off` | the navigation side is ready to receive |
+| `iap2 apply pict=… dist=… street="…"` | a maneuver reached the cluster widget |
+
+If the phone line never appears, the phone is not sending guidance (the app in
+use may not support it) or the session did not accept the declaration; if the
+`iap2 apply` line never appears while the phone line does, the two halves are
+not meeting on the hand-off socket. `CLUSTER_NAV_MIRROR_TAP_DEBUG=1` on the
+multimedia drop-in makes the tap log every link event as well.
+
+### Getting back to stock
+
+Everything this tool changes is either a file of its own or a backup copy
+away:
+
+- the two drop-ins and the two libraries are **our own files** — deleting them
+  (or just the second `Environment=` line) puts the units back exactly as they
+  were;
+- the stock screens it patches are copied into `/opt/nac_wave/backup/` before
+  the first change, one copy per file, never overwritten, and `--uninstall`
+  puts them back byte for byte (the patch test checks that on every run).
+
+If the HMI does not come up after an installation, the unit is still reachable
+over SSH, and one command is enough:
+
+```sh
+sh /tmp/nwr-install/unit/apply.sh --uninstall      # or, if the payload is gone:
+rm -f /etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf \
+      /etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf
+systemctl daemon-reload && reboot
+```
+
+The second form only removes our two drop-ins, which is what takes the two
+libraries out of the two processes; the stock unit files are never touched.
 
 ## Tests that run on a computer
 
@@ -177,6 +271,12 @@ cc -std=c11 -Wall -Wextra -O2 features/startstop-disable/src/service/nwr_startst
 cc -std=c11 -Wall -Wextra -O2 features/comfort-warmup/src/service/nwr_warmup_logic.c \
    features/comfort-warmup/tests/nwr_warmup_logic_test.c \
    -o /tmp/nwr_warmup_logic_test && /tmp/nwr_warmup_logic_test
+c++ -std=c++17 -Wall -Wextra -O2 features/cluster-nav-mirror/src/iap2_route_guidance.cpp \
+   features/cluster-nav-mirror/tests/iap2_route_guidance_test.cpp \
+   -o /tmp/iap2_rg_test && /tmp/iap2_rg_test
+c++ -std=c++17 -Wall -Wextra -O2 features/cluster-nav-mirror/src/iap2_link.cpp \
+   features/cluster-nav-mirror/tests/iap2_link_test.cpp \
+   -o /tmp/iap2_link_test && /tmp/iap2_link_test
 ```
 
 `patch_test.sh` builds a tree of its own (no unit, nothing from the unit), runs
@@ -185,15 +285,21 @@ anchor says, that a second run changes nothing, that a file is patched once,
 that unpatching gives the file back byte for byte, that an anchor that does not
 match fails without touching the file, and that the emergency copy is kept.
 `apply_test.sh` runs `apply.sh` against a fake unit tree and a stub
-`systemctl`, covering installation of both switch features, idempotence,
-deselecting each feature, `--status`, and `--uninstall` (including the watcher
-unit, binary, configured default and session state). The state test covers
-both settings' files, and the Start-Stop logic test covers startup grace,
-pulses, feedback, bounded retries, backoff, unknown status and turning the
-setting off mid-pulse, and the Comfort warm-up logic test covers the cold-start
-engagement, the recirculation gap, the warm hand-back to AUTO, the driver-override
-back-off and the fail-safe on unknown data. They pass on a host; none of this is a
-vehicle test.
+`systemctl`, covering installation of every feature, idempotence, deselecting
+each feature, `--status`, and `--uninstall` (including the watcher units and
+binaries, the cluster observer's library and preload drop-in, the configured
+defaults and the session state). The state test covers the core's state files,
+the Start-Stop logic test covers startup grace, pulses, feedback, bounded
+retries, backoff, unknown status and turning the setting off mid-pulse, the
+Comfort warm-up logic test covers the cold-start engagement, the recirculation
+gap, the warm hand-back to AUTO, the driver-override back-off and the fail-safe
+on unknown data, and the iAP2 Route Guidance test covers the decoder's framing,
+its all-or-nothing merge, the maneuver→pictogram mapping, roundabout exits,
+junction geometry and the lane guidance, while the link test covers the link
+packets and both their checksums, the control session's discovery, the sequence
+handling, the identification rewrite and its refusals, the appended
+subscription and its message-boundary rule. They pass on a host; none of this is
+a vehicle test.
 
 ## Undoing it
 
@@ -203,7 +309,9 @@ vehicle test.
 
 That takes our blocks out of the two stock screens, removes our components, the
 entry's icon, the services (core, Start-Stop watcher and Comfort warm-up
-watcher), their descriptors and boot files, the installed version and library,
-the installed features list, the versions file, and all configured defaults and
-session-state files, and leaves the backups in place. Uninstalling on the unit
-itself is the same script: `sh /tmp/nwr-install/unit/apply.sh --uninstall`.
+watcher), their descriptors and boot files, the cluster navigation observer and
+its preload drop-in, the iAP2 session tap and its preload drop-in, the installed
+version and libraries, the installed features list, the versions file, and all
+configured defaults and session-state files, and leaves the backups in place.
+Uninstalling on the unit itself is the same script:
+`sh /tmp/nwr-install/unit/apply.sh --uninstall`.

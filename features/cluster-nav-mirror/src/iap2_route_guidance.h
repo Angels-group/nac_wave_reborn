@@ -129,6 +129,7 @@ enum Iap2RouteGuidanceState : uint8_t {
 // ManeuverState (0x5201 parameter 2).
 enum Iap2ManeuverState : uint8_t {
   kIap2ManeuverContinue = 0,
+  kIap2ManeuverInitial = 1,
   kIap2ManeuverPrepare = 2,
   kIap2ManeuverExecute = 3,
 };
@@ -161,6 +162,7 @@ constexpr size_t kIap2MaxLaneGuidances = 8;
 constexpr size_t kIap2MaxLanesPerGuidance = 8;
 constexpr size_t kIap2MaxLaneDirections = 6;
 constexpr size_t kIap2MaxCurrentManeuvers = 4;
+constexpr size_t kIap2MaxJunctionElements = 8;
 
 // One maneuver, keyed by its index (0x5202 parameter 1). Absent fields keep
 // their last value until the phone updates them again.
@@ -176,6 +178,15 @@ struct Iap2Maneuver {
   uint32_t distance_between_m = 0;
   bool has_linked_lane = false;
   uint16_t linked_lane_index = 0;
+  // Junction geometry (0x5202 parameters 10 and 11): the angles of the roads
+  // that meet at this maneuver, and the angle of the road it exits on. The
+  // phone sends them only when it has something to draw; an entry element is
+  // implied at 180 degrees, positive angles to the right.
+  bool has_junction_elements = false;
+  uint8_t junction_element_count = 0;
+  int16_t junction_elements[kIap2MaxJunctionElements] = {0};
+  bool has_junction_exit_angle = false;
+  int16_t junction_exit_angle = 0;
   char after_road[kIap2MaxRoadName] = {0};
   char description[kIap2MaxRoadName] = {0};
   char exit_info[kIap2MaxRoadName] = {0};
@@ -294,6 +305,27 @@ struct Iap2WidgetUpdate {
   uint8_t driving_side = 0;
   bool has_lane_guidance = false;
   const Iap2LaneGuidance* lane_guidance = nullptr;  // borrowed from the model
+
+  // Roundabout exit number (1..19), derived from the maneuver type: the
+  // phone encodes "RoundaboutExitN" as type 27 + N.
+  bool has_roundabout_exit = false;
+  uint8_t roundabout_exit = 0;
+
+  // Highway exit information (0x5202 parameter 13), only sent when the head
+  // unit asks for it in the 0x5200 request.
+  bool has_exit_info = false;
+  char exit_info[kIap2MaxRoadName] = {0};
+
+  // The maneuver's own description (0x5202 parameter 2).
+  bool has_maneuver_description = false;
+  char maneuver_description[kIap2MaxRoadName] = {0};
+
+  // Junction geometry (0x5202 parameters 10 and 11), when the phone sent it.
+  bool has_junction = false;
+  uint8_t junction_element_count = 0;
+  int16_t junction_elements[kIap2MaxJunctionElements] = {0};
+  bool has_junction_exit_angle = false;
+  int16_t junction_exit_angle = 0;
 };
 
 // Maps an iAP2 ManeuverType byte (0..53) to the instrument-cluster
@@ -342,11 +374,13 @@ bool BuildWidgetUpdate(const RouteGuidanceModel& model, Iap2WidgetUpdate* out);
 
 // Builds a StartRouteGuidanceUpdates (0x5200) request that asks the phone to
 // start sending the route-guidance stream for one display component: the
-// component identifier plus the three empty request flags (report the source
-// app's name, report whether the source supports route guidance, and that we
-// show exit information). This is the message the head unit sends the phone;
+// component identifier plus four empty request flags. Each flag is what makes
+// the phone send the matching field: report the source app's name, report
+// whether the source supports route guidance, that we show exit information
+// (0x5202 parameter 13), and that we want the destination time-zone offset
+// (0x5201 parameter 21). This is the message the head unit sends the phone;
 // the phone answers with 0x5201/0x5202/0x5204. Returns the message length in
-// bytes, or 0 if the output buffer is too small (24 bytes is enough).
+// bytes, or 0 if the output buffer is too small (28 bytes is enough).
 size_t BuildStartRouteGuidanceUpdates(uint16_t component_id, uint8_t* out, size_t capacity);
 
 // Reassembles complete iAP2 control messages out of an arbitrary byte stream.

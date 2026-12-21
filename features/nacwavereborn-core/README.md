@@ -31,7 +31,7 @@ car**, and nothing here has **run on hardware**.
 | `src/qml/NwrSettingsRow.qml` | one row: the name on the left, the entry's control on the right |
 | `src/qml/NwrOffOnSwitch.qml` | the system's own two-state switch |
 | `src/qml/NwrInfoButton.qml` | the "i in a circle" the version row carries, the same mark the system's own list rows end with |
-| `src/qml/NwrVersionList.qml` | the versions view: the core and every installed feature with the version recorded for it |
+| `src/qml/NwrVersionList.qml` | the versions view: the core and every installed feature with the version recorded for it, scrolling with the system's own arrows when it is long |
 | `src/qml/NwrEntryButton.qml` | the entry in the Connected Apps row |
 | `src/qml/NwrState.qml` | the state as the screens see it: it reads the state files and calls the service |
 | `src/service/nwr_state.{h,c}` | the state's own rules and its files; plain C, unit-tested on the host |
@@ -74,7 +74,10 @@ car**, and nothing here has **run on hardware**.
   **versions view** that reads it. The core and every installed feature are
   listed with the version they were built as, so a core and a feature that were
   updated separately can be told apart -- which a single number on the page
-  could not show.
+  could not show. A feature with no switch of its own (the music library, the
+  cluster navigation observer) is listed there too, and when the list is longer
+  than the view it scrolls the way the system's own lists do, with the up/down
+  arrows and a scroll indicator.
 
 ![The tool's page](docs/settings-page.png)
 
@@ -89,8 +92,10 @@ would have nothing to switch.*
 
 *The versions view the information mark opens: the same page frame, with one row
 per entry -- the core first, then each installed feature, the version on the
-right. A feature that is not installed is not listed. The numbers come from the
-features' own `VERSION` files; the preview reads them from the repository.*
+right. A feature that is not installed is not listed. When the list is longer
+than the view it scrolls with the up/down arrows at the right and the thin scroll
+indicator on the far right, both of them the system's own. The numbers come from
+the features' own `VERSION` files; the preview reads them from the repository.*
 
 ## What is not done
 

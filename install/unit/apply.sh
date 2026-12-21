@@ -82,6 +82,10 @@ nwr_versions_write() {
         printf 'comfort-warmup\tComfort warm-up\t%s\n' \
             "$(nwr_version_of comfort-warmup)" >> "$file"
     fi
+    if have_feature cluster-nav-mirror; then
+        printf 'cluster-nav-mirror\tCluster nav mirror\t%s\n' \
+            "$(nwr_version_of cluster-nav-mirror)" >> "$file"
+    fi
     nwr_say "versions: $file"
 }
 
@@ -307,6 +311,140 @@ nwr_warmup_remove() {
 }
 
 # ---------------------------------------------------------------------------
+# The cluster navigation observer (an LD_PRELOAD into the navigation app)
+#
+# The library observes the navigation app's own calls and keeps a copy of the
+# phone's turn-by-turn guidance; it changes nothing unless the app is started
+# with CLUSTER_NAV_MIRROR_APPLY=1. It is loaded through a drop-in for the
+# unit's own navapp.service, so the stock unit file is never touched and only
+# our own file has to be removed again.
+# ---------------------------------------------------------------------------
+
+nwr_cluster_nav_lib() { echo "$NWR_LIB_DIR/cluster_nav_mirror.so"; }
+
+nwr_cluster_nav_dropin() {
+    echo "$NWR_ROOT/etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf"
+}
+
+# The session tap: the library that watches the USB link in the process that
+# owns the accessory session. That process is a child of the multimedia
+# service, so the environment of a drop-in for mms.service reaches it.
+nwr_iap2_tap_lib() { echo "$NWR_LIB_DIR/nwr_iap2_tap.so"; }
+
+nwr_iap2_tap_dropin() {
+    echo "$NWR_ROOT/etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf"
+}
+
+nwr_iap2_tap_install() {
+    lib=$(nwr_iap2_tap_lib)
+    if [ ! -f "$lib" ]; then
+        nwr_say "the iAP2 session tap was not built"
+        nwr_iap2_tap_remove
+        return 0
+    fi
+    dropin=$(nwr_iap2_tap_dropin)
+    mkdir -p "$(dirname "$dropin")"
+    cat > "$dropin" <<'EOF'
+# NacWave Reborn — the iAP2 session tap.
+#
+# The multimedia service starts the process that owns the accessory session,
+# the USB link to the phone, and the child inherits this environment, so the
+# library is loaded there. It watches the link and hands the phone's Route
+# Guidance to the navigation process, which owns the cluster's maneuver
+# widget.
+#
+# NOTHING HERE HAS BEEN TRIED ON A CAR AND IT MAY NOT WORK. This switch is
+# the one step that changes what the car tells the phone: the library adds a
+# route-guidance component to the accessory identification and sends the
+# subscription that makes the phone start sending guidance. That is the only
+# way to get it at all on this firmware — the stock stack never asks for it —
+# but it can only be judged on the vehicle. See "Trying it on a car" in
+# install/README.md for what to look at if nothing shows up.
+#
+# It never adds a link packet, so the session's own sequence numbers are not
+# disturbed; remove this file (and the library in /opt/nac_wave/lib) to take
+# it back out, or drop the second Environment= line to go back to watching
+# only. The stock unit files and the unit's own drop-ins are never touched.
+[Service]
+Environment=LD_PRELOAD=/opt/nac_wave/lib/nwr_iap2_tap.so
+Environment=CLUSTER_NAV_MIRROR_UPSTREAM=1
+EOF
+    nwr_say "iAP2 session tap: $lib"
+    nwr_say "loaded into the multimedia service's session process through $dropin"
+    systemctl daemon-reload 2>/dev/null || true
+}
+
+nwr_iap2_tap_remove() {
+    had=0
+    [ -f "$(nwr_iap2_tap_dropin)" ] && had=1
+    [ -f "$(nwr_iap2_tap_lib)" ] && had=1
+    # Only our own drop-in goes: mms.service.d holds the stock
+    # ovip-plugin-std.conf and restrict.conf and must keep them.
+    rm -f "$(nwr_iap2_tap_dropin)"
+    rm -f "$(nwr_iap2_tap_lib)"
+    systemctl daemon-reload 2>/dev/null || true
+    if [ "$had" = 1 ]; then
+        nwr_say "iAP2 session tap removed"
+    fi
+    return 0
+}
+
+nwr_cluster_nav_install() {
+    lib=$(nwr_cluster_nav_lib)
+    if [ ! -f "$lib" ]; then
+        nwr_say "the cluster navigation observer was not built"
+        nwr_cluster_nav_remove
+        return 0
+    fi
+    dropin=$(nwr_cluster_nav_dropin)
+    mkdir -p "$(dirname "$dropin")"
+    cat > "$dropin" <<'EOF'
+# NacWave Reborn — the cluster navigation observer.
+#
+# Loaded into the navigation application by the dynamic linker, so the library
+# sees the app's own calls and can keep a copy of the phone's turn-by-turn
+# guidance. It receives the phone's Route Guidance from the session tap and,
+# with the switch below, lets it drive the cluster's maneuver widget.
+#
+# NOTHING HERE HAS BEEN TRIED ON A CAR AND IT MAY NOT WORK. Whether the phone
+# sends Route Guidance at all, and whether its session accepts what the tap
+# adds, can only be settled on the vehicle — see "Trying it on a car" in
+# install/README.md for what to look at if nothing shows up.
+#
+# This library only ever observes unless CLUSTER_NAV_MIRROR_APPLY=1 is set,
+# and neither the stock unit file nor the unit's own drop-ins are touched:
+# remove this file (and the library in /opt/nac_wave/lib) to take it back out.
+#
+# CLUSTER_NAV_MIRROR_APPLY_LANES=1 would drive the lane strip as well. It is
+# left off because two of its rows (the U-turns) rest on one inferred step in
+# the stock lane tables.
+[Service]
+Environment=LD_PRELOAD=/opt/nac_wave/lib/cluster_nav_mirror.so
+Environment=CLUSTER_NAV_MIRROR_APPLY=1
+EOF
+    nwr_say "cluster navigation observer: $lib"
+    nwr_say "loaded by the navigation app through $dropin"
+    systemctl daemon-reload 2>/dev/null || true
+    nwr_iap2_tap_install
+}
+
+nwr_cluster_nav_remove() {
+    had=0
+    [ -f "$(nwr_cluster_nav_dropin)" ] && had=1
+    [ -f "$(nwr_cluster_nav_lib)" ] && had=1
+    # Only our own drop-in goes: the unit's navapp.service.d directory holds
+    # the stock restrict.conf and must stay.
+    rm -f "$(nwr_cluster_nav_dropin)"
+    rm -f "$(nwr_cluster_nav_lib)"
+    systemctl daemon-reload 2>/dev/null || true
+    if [ "$had" = 1 ]; then
+        nwr_say "cluster navigation observer removed"
+    fi
+    nwr_iap2_tap_remove
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Status
 # ---------------------------------------------------------------------------
 
@@ -371,6 +509,26 @@ nwr_status() {
     else
         echo "warmup service: not installed"
     fi
+    if [ -f "$(nwr_cluster_nav_lib)" ]; then
+        echo "cluster nav observer: installed"
+        if [ -f "$(nwr_cluster_nav_dropin)" ]; then
+            echo "cluster nav observer: loaded by the navigation app"
+        else
+            echo "cluster nav observer: not loaded"
+        fi
+    else
+        echo "cluster nav observer: not installed"
+    fi
+    if [ -f "$(nwr_iap2_tap_lib)" ]; then
+        echo "iAP2 session tap: installed"
+        if [ -f "$(nwr_iap2_tap_dropin)" ]; then
+            echo "iAP2 session tap: loaded by the multimedia service"
+        else
+            echo "iAP2 session tap: not loaded"
+        fi
+    else
+        echo "iAP2 session tap: not installed"
+    fi
     echo "files: $NWR_BASE"
     echo "backups: $NWR_BACKUP_DIR"
 }
@@ -390,6 +548,7 @@ if [ "$NWR_MODE" = uninstall ]; then
     nwr_icons_remove
     nwr_startstop_remove
     nwr_warmup_remove
+    nwr_cluster_nav_remove
     rm -f "$NWR_SESSION_DIR/statusbar" "$NWR_SESSION_DIR/startstop" \
           "$NWR_SESSION_DIR/warmup"
     rm -f "$NWR_CONFIG_DIR/features" "$NWR_CONFIG_DIR/statusbar" \
@@ -488,6 +647,25 @@ if have_feature comfort-warmup; then
 else
     nwr_say "feature: Comfort warm-up was not chosen"
     nwr_warmup_remove
+fi
+
+# --- the cluster navigation observer ---------------------------------------
+
+if have_feature cluster-nav-mirror; then
+    nwr_say "feature: the cluster navigation observer"
+    if [ -f "$NWR_PAYLOAD/cluster_nav_mirror.so" ]; then
+        nwr_copy "$NWR_PAYLOAD/cluster_nav_mirror.so" "$(nwr_cluster_nav_lib)"
+        if [ -f "$NWR_PAYLOAD/nwr_iap2_tap.so" ]; then
+            nwr_copy "$NWR_PAYLOAD/nwr_iap2_tap.so" "$(nwr_iap2_tap_lib)"
+        fi
+        nwr_cluster_nav_install
+    else
+        nwr_say "the cluster navigation observer was not built"
+        nwr_cluster_nav_remove
+    fi
+else
+    nwr_say "feature: the cluster navigation observer was not chosen"
+    nwr_cluster_nav_remove
 fi
 
 # --- the CarPlay music feature ---------------------------------------------

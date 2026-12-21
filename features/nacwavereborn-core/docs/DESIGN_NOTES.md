@@ -148,7 +148,7 @@ reads as part of the system:
 | line | one pixel, at the bottom of the labels |
 | indicator | `dpiPx(10)` high, half the width, under the active side, in the theme's own switch colour |
 
-### The rows of 0.3.0
+### The rows of 0.4.0
 
 | row | what it does |
 |---|---|
@@ -176,10 +176,17 @@ rows. It lists one row per entry:
 That file is written by the installation from the `VERSION` file each feature
 carries in its source directory. It holds the core first and then every feature
 that was installed, one `key`/`name`/`version` line each; a feature that was not
-installed has no line, because there is nothing of it on the unit to report. The
-view is therefore the honest answer to “which versions are on this unit?” — and,
-because the core and a feature can be updated separately, the place a drifted
-pair is noticed.
+installed has no line, because there is nothing of it on the unit to report. A
+feature that has nothing to switch -- the music library, the cluster navigation
+observer -- is listed here all the same: this view is about what is installed,
+not about what is switchable. The view is therefore the honest answer to “which
+versions are on this unit?” -- and, because the core and a feature can be
+updated separately, the place a drifted pair is noticed.
+
+The list can grow past the screen as the tool gains features, so it scrolls the
+way the system's own lists do: the up/down arrows at the right (the same
+`SpinnerButtons` the Drive app's list uses) and the thin scroll indicator on the
+far right, both shown only while the entries do not all fit.
 
 The columns, sizes and the phone-side of the tool are out of scope here; this is
 the frame the later rows are added to.

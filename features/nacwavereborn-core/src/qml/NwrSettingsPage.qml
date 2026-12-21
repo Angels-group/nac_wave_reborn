@@ -126,6 +126,7 @@ SecondaryScreen {
     function showVersions() {
         versions.refresh()
         page.showingVersions = true
+        versions.resetScroll()
     }
 
     Component.onCompleted: {

@@ -36,6 +36,10 @@ as before, while we gain access to the same data the cluster sees.
   all), so nothing the navigation logic calls is silently missed. Each name
   was confirmed present in the target library; the trampolines never touch a
   field, they record the arguments and forward the call unchanged.
+- **The input half** (`src/iap2_link.*`, `src/iap2_tap.cpp`,
+  `src/iap2_peer.h`): the link layer, the identification declaration, the
+  subscription, the outgoing rewriter and the library that watches the
+  accessory session's USB link — see the link-layer section below.
 
 ## The iAP2 Route Guidance decoder (`src/iap2_route_guidance.*`)
 
@@ -60,10 +64,15 @@ the cluster's maneuver widget should show.
   disk (see "NAND safety"); it is fed whole messages and keeps a fixed-
   size model plus fixed-size maneuver/lane stores.
 - **Both directions.** `BuildStartRouteGuidanceUpdates()` builds the
-  `0x5200` request that asks the phone to start streaming (byte-for-byte
-  the documented subscription), and `Iap2ControlAssembler` reassembles
-  complete control messages out of a raw byte stream — so a hook can feed
-  either whole messages (`cluster_nav_mirror_submit_iap2()`) or raw bytes
+  `0x5200` request that asks the phone to start streaming: the component
+  identifier and four empty request flags, each enabling one field the phone
+  then sends — 1 the source app's name, 2 whether the source supports route
+  guidance, 3 that the head unit shows exit information (`0x5202`
+  parameter 13), and 4 that it wants the destination time-zone offset
+  (`0x5201` parameter 21), which is what the ETA is folded with. And
+  `Iap2ControlAssembler` reassembles complete control messages out of a raw
+  byte stream — so a hook can feed either whole messages
+  (`cluster_nav_mirror_submit_iap2()`) or raw bytes
   (`cluster_nav_mirror_feed_iap2_bytes()`).
 
 ### Maneuver → pictogram mapping
@@ -108,9 +117,29 @@ Two further protocol behaviours are handled deliberately:
   locating and arrived states so a route with no maneuver to show produces
   no update.
 
+A few more fields are carried through to the widget update, because the stock
+maneuver widget can use them:
+
+- **Roundabout exit number.** The phone encodes "take the Nth exit" as
+  maneuver type 27 + N (28..46), so the decoder derives a 1..19 exit number
+  from the type and passes it on.
+- **Junction geometry** (`0x5202` parameters 10 and 11): the angles of the
+  roads meeting at the maneuver, and the angle of the road it exits on. The
+  phone sends them only when it has something to draw; an entry element is
+  implied at 180 degrees, positive angles to the right.
+- **The highway exit string** (`0x5202` parameter 13), sent only when the
+  head unit asks for it in `0x5200`, and **the maneuver's own description**
+  (`0x5202` parameter 2).
+
+The fields the decoder deliberately ignores — the pre-formatted distance
+strings and their units, the total maneuver and lane counts, the
+"visible in app" flag, the source name, and the electric-vehicle charge
+parameters — are skipped by id, so they neither break parsing nor appear in
+the model.
+
 The mapping is covered by host-side unit tests, together with the framing,
-the all-or-nothing merge, the lane groups, the `0x5200` builder and the
-control-message assembler.
+the all-or-nothing merge, the lane groups, the roundabout exits, the junction
+geometry, the `0x5200` builder and the control-message assembler.
 
 ### Lane guidance → cluster lane types
 
@@ -166,14 +195,148 @@ distance units (metres) and its lane codes (…, 6-10 for the lane to take,
 work documents for the same signals. This decoder is written from those
 protocol facts, not derived from any other project's source.
 
+## The iAP2 link layer, and the tap that owns it (`src/iap2_link.*`, `src/iap2_tap.cpp`)
+
+Everything above is about what to *do* with the phone's guidance. Getting it
+at all is the other half, and on this firmware it is the harder one.
+
+### Where the phone's guidance can be seen
+
+The accessory session — the USB link to the phone — is not owned by the
+navigation application. It is owned by `ipod-player`, started by the
+multimedia service (`mms.service`), which is the process that
+
+- claims the phone's HID interface and talks to it through libusb's
+  interrupt endpoint (the unit's own udev rule unbinds `usbhid` so that it
+  can),
+- runs the iAP2 implementation, `libiap.so` ("Conti IAP2"), including
+  identification, the authentication coprocessor and the 0xFF 0x5A link
+  layer, and
+- is the only process in the whole root filesystem that links `libiap.so`.
+
+Two consequences follow, and they shape everything below.
+
+1. **Nothing in the stock firmware asks for Route Guidance.** The iAP2
+   Route Guidance messages are 0x5200–0x5204; `libiap.so` contains no
+   reference to 0x5201–0x5204 at all, so even if the phone sent guidance,
+   the stock stack would ignore it. (The Cinemo SDK in the other CarPlay
+   process, `libNmeSDK.so`, does export a route-guidance API — but nothing
+   in this firmware calls it, so it is dormant here.) The feature therefore
+   has to subscribe itself, from inside the session.
+2. **The two halves cannot live in one process.** Only `ipod-player` can see
+   the phone; only the navigation application can drive the cluster widget.
+
+### The link layer
+
+What an observer of that endpoint sees is not control messages but link
+packets: 0xFF 0x5A frames — documented in `src/iap2_link.h` — with a header
+checksum and a payload checksum, a control byte (SYN / ACK / EAK / RST), a
+sequence number and a session id. One of the link's sessions carries the
+control stream, and the SYN packet names it. `Iap2LinkMonitor` reassembles
+the frames out of the byte stream, validates both checksums, drops a packet
+that fails them, notices a sequence gap (which means the message in flight
+lost bytes, so the partial message is dropped rather than spliced into the
+next one), and hands the control session's payload bytes up.
+`Iap2ControlAssembler`, from the decoder module, then turns those bytes into
+whole messages.
+
+The framing is not guessed: it is the same shape the open projects that
+already read iAP2 Route Guidance off a real car see, and the tests drive
+synthetic streams through every path above — byte by byte, split across
+transfers, with junk around them, with a broken checksum, and with sequence
+gaps.
+
+### Asking the phone for guidance
+
+Two outgoing messages are needed, and both are in the specification
+(`IdentificationInformation` 0x1D01 and `StartRouteGuidanceUpdates` 0x5200):
+
+- **The declaration.** A Route Guidance display component has to be declared
+  before the phone will address guidance to it. Parameter 30 of the
+  identification is a `RouteGuidanceDisplayComponent` group — identifier,
+  name, the four text lengths, the maneuver-storage capacity, the
+  lane-guidance text length and its storage capacity — and parameters 6 and
+  7, the messages this accessory sends and expects, have to name 0x5200 and
+  0x5203 and 0x5201, 0x5202 and 0x5204.
+  `Iap2IdentificationAddRouteGuidance()` adds exactly that, keeps every
+  existing parameter and message id, and refuses — returning 0 — when the
+  message is not an identification, when it already declares a component
+  (the caller then adopts that component's identifier instead of adding a
+  second one), or when the result would not fit, in which case the caller
+  sends the original message untouched.
+- **The subscription.** `BuildStartRouteGuidanceUpdates()`, in the decoder
+  module, builds the 0x5200 request: the component identifier and the four
+  request flags. Flag 4 is the easy one to miss — without it the phone never
+  sends the destination time-zone offset, and the ETA would be folded with
+  nothing.
+
+### How those two messages get out without disturbing the link
+
+The outgoing direction belongs to the stock session: its sequence numbers,
+its acknowledgements, its retransmissions. `Iap2OutStream` therefore never
+adds a packet. It holds each packet until it is whole, and then makes one of
+the two changes *inside* it:
+
+- the identification packet is rewritten so that its declaration is added —
+  the packet grows, and the caller sends the extra transfers itself, but the
+  link's sequence number is untouched because it is still the same packet;
+- the subscription is appended to a packet whose control payload *ends on a
+  message boundary* — a boundary is the only place it is safe to append,
+  because the device reads the control stream as a sequence of messages and
+  would otherwise read our bytes as part of the message in flight.
+
+That is the decision worth looking at closely: it is what makes the feature
+possible without a second sequence space, and it is also why nothing else in
+the stream changes. With both options off, the outgoing stream passes through
+byte for byte — which is the default.
+
+### The tap, and the hand-off
+
+`iap2_tap.cpp` is the thin part that only exists on the unit. It interposes
+`libusb_interrupt_transfer` — and `libusb_bulk_transfer`, for a firmware that
+uses bulk — so it sees the link in both directions, feeds the inbound monitor,
+sends the outbound stream through the rewriter, and hands every complete
+Route Guidance message to the navigation process over an abstract Unix
+datagram socket: no file, so no NAND write. A link reset is handed over too,
+as `StopRouteGuidanceUpdates`, because the widget must stop showing a
+maneuver whose session is gone.
+
+Both interposed calls are exact: the same arguments, the same return value,
+the same bytes. Loaded into a process that has no iAP2 session, the tap
+simply never sees one.
+
+### What is verified, and what only a car can settle
+
+Verified here, by host unit tests: the framing and both checksums, the
+control session's discovery, the sequence handling, the identification
+rewrite including its refusals, the appended subscription and its boundary
+rule, the subscription bytes, the session gating — and the whole decoder.
+
+Not verified, and not verifiable without a car: whether the phone emits Route
+Guidance for the navigation app in use; whether a real session accepts the
+enlarged identification and the appended subscription; and whether the
+capacities declared (96 characters, 16 maneuvers, 16 lane guidances) are the
+ones that suit the widget.
+
+The installation therefore switches the feature on and says so plainly: **it
+may not work**. `CLUSTER_NAV_MIRROR_UPSTREAM=1` (the declaration and the
+subscription) and `CLUSTER_NAV_MIRROR_APPLY=1` (driving the widget) are written
+into the two drop-ins by default, because a feature that has to be switched on
+by hand cannot be judged at all. Either one goes away by deleting a line, and
+neither the stock unit files nor the units' own drop-ins are touched. Each half
+writes what it sees to its own unit's log, so a car says which step failed: the
+checkpoints, what each one means, and the way back to stock are in
+`install/README.md` under "Trying it on a car".
+
 ## Applying a maneuver to the widget (the track 1b output half)
 
 `cluster_nav_mirror_submit_iap2()` merges an incoming message into the
 decoder; the 300 ms timer then derives a `WidgetUpdate` and, **only when
 `CLUSTER_NAV_MIRROR_APPLY=1` is set**, calls the real display-proxy setters
 through `dlsym(RTLD_NEXT, …)` so the phone's maneuver lights up the native
-widget. With apply off (the default) the component only observes, so a
-plain `LD_PRELOAD` can never change what the cluster shows.
+widget. The installation sets that switch, so a fresh install applies; with it
+off the component only observes, and a plain `LD_PRELOAD` can never change what
+the cluster shows.
 
 Only setters whose meaning is fully pinned down are called, all with the
 same usage status the stock guidance logic uses while guidance is active:
@@ -220,40 +383,46 @@ particular is untested on hardware.
   NAC's navigation process always pulls in GLib through Qt/DBus, so the
   defensive "what if GLib isn't there" path isn't needed here — a direct
   link is simpler to read and to verify.
-- **Sizing the table for all 20 methods from the start**, rather than only
-  the ones currently implemented — this makes it easier to add more
-  trampolines later without changing the data structure again.
+- **Sizing the table for the whole `INavExportDisplay` surface from the
+  start**, rather than only the methods currently used — the navigation
+  logic calls many of them, and a trampoline that is missing means the
+  observer simply never sees that call.
 
 ## What's left to do
 
-- **Applying a maneuver to the widget is implemented but off by default**
-  (see the track 1b section above). The remaining apply-path gaps are lane
-  guidance (needs the stock lane-type enum), driving side and navigation
-  status. The scalar setters (pictogram, instruction distance, distance to
-  destination, street name, arrival time) and `send()` are wired up.
-- **12 of the 20 `INavExportDisplay` methods aren't intercepted yet** —
-  `setSpeedLimit`, `setLaneGuidance`, `setArrivalTime`, `setStreetName`,
-  `setDistanceToDestination`, `setArrivalFlagIcon`, `setArrivalTimeIcon`,
-  `setLaneGuidanceVisibility`, `setDetailedInstructionStreetName`,
-  `setDetailedInstructionDynamicPictogram`, `send`, and others. Until
-  they're added, the navigation app may call any of them and the observer
-  simply won't see it — no crash, just missing data. Before relying on any
-  of these in a new feature, confirm the symbol actually exists in your
-  target firmware first (see `../../BUILDING.md`) rather than assuming it.
-- **Startup behaviour when mirroring isn't active yet.** The logic that
-  should reset every value to "show nothing" on first start isn't fully
-  implemented — only flagged as a TODO in the code.
-- **Exit-name localisation for roundabouts** — an optional piece (reading
-  translation files from `/usr/share/ovip/Nav/adr/values-<lang>/strings.xml`,
-  with its own lightweight XML parsing). Not part of the current scope.
-- **The actual transport to a physical cluster screen.** This file only
-  observes the navigation app and caches the data; `Flush()` calls an
-  external callback (`g_sink`), but what to actually do with that data —
-  encode video, send it over USB, draw it on screen — is a separate, much
-  larger task not touched here.
-- **Testing on real hardware.** Nothing above has run on an actual NAC yet
-  — everything is written from the intended behaviour and checked only for
-  compiling and linking against the real target (see `../../BUILDING.md`).
+- **The last mile of the input path is a car-only step.** The tap, the link
+  layer, the declaration and the subscription are written and unit-tested;
+  what is left — whether the phone emits Route Guidance, whether a real
+  session accepts the enlarged identification and the appended subscription —
+  cannot be settled off the car. The installation switches it on anyway (see
+  "What is verified, and what only a car can settle" above), and says plainly
+  that it may not work.
+- **Applying a maneuver to the widget is implemented and switched on by the
+  installation.** `CLUSTER_NAV_MIRROR_APPLY=1`, written into the drop-in,
+  lets a decoded maneuver drive the real setters; lane guidance has its own
+  switch
+  (`CLUSTER_NAV_MIRROR_APPLY_LANES=1`), because its two U-turn rows rest on
+  one inferred step in the stock tables. Driving side and navigation status
+  are decoded but not applied — the values the stock enum expects are not
+  confirmed, and the maneuver pictogram already carries the side where it
+  matters.
+- **Clearing the widget when the guidance ends** is implemented
+  (`ClearWidget()`, driven both by the decoder losing its route and by the
+  session's reset arriving over the hand-off). It hides what we drove rather
+  than restoring what the stock navigation logic had put there: those values
+  are Qt objects the stock code builds on its own stack for the call, and
+  they are gone by the time anyone could replay them. If the stock logic is
+  navigating, its next update restores every field by itself — which is why
+  hiding is enough.
+- **Exit-name localisation for roundabouts** — optional, out of scope.
+- **The transport to a physical cluster screen.** This library only observes
+  the navigation app and caches the data; `Flush()` calls an external
+  callback (`g_sink`, now settable with `cluster_nav_mirror_set_sink()`), but
+  encoding a picture and putting it on the cluster is the separate
+  `carplay-cluster-video` work, not touched here.
+- **Testing on real hardware.** Nothing here has run on an actual NAC:
+  neither the observation path, nor the two systemd drop-ins that load the
+  libraries, nor the tap's view of the USB link, nor the apply path.
 
 ## NAND safety and diagnostics (hardware-critical)
 
@@ -311,6 +480,39 @@ void cluster_nav_mirror_feed_iap2_bytes(const uint8_t *data, size_t len);
 
 which reassembles complete control messages from the stream and forwards
 each one to `cluster_nav_mirror_submit_iap2()`.
+
+The library also exports the sink setter, so a second consumer of the
+observed stock values can register itself:
+
+```c
+void cluster_nav_mirror_set_sink(
+    void (*sink)(int method_id, uint32_t arg0, uint32_t arg1));
+```
+
+It is called once per changed field, on the timer's thread, with the method
+id and the two raw arguments the navigation logic passed. Registering one is
+optional: the observer works without it.
+
+## The hand-off between the two processes
+
+The input half cannot be a single process (see the link-layer section above),
+so the two halves meet on one abstract Unix datagram socket:
+
+```c
+constexpr char kIap2PeerSocketName[] = "nwr-iap2-route-guidance";
+```
+
+The navigation process binds it — it is the one that starts at boot and stays
+— and the session process sends to it, one datagram per complete control
+message, exactly as it came off the wire. A datagram whose message id is
+`0x5203` (StopRouteGuidanceUpdates) means the session went away, so the
+widget stops showing what it was showing. The socket is abstract on Linux:
+no file, no NAND write, nothing to clean up, and nothing to unlink if a
+process dies.
+
+Sending is one-way and never waits: an observer has no business blocking the
+process that owns the phone's session, and if nobody is listening the message
+is simply dropped.
 
 ## Checking compatibility before porting to another firmware
 

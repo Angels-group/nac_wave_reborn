@@ -236,6 +236,23 @@ bool ParseManeuverUpdate(const uint8_t* body, size_t len, Iap2Maneuver* m) {
         if (!AsU8(t, &m->junction_type)) return false;
         m->has_junction_type = true;
         break;
+      case rgm::kJunctionElementAngle: {
+        // A repeated i16 (zero or more). An odd byte count is a structural
+        // error; the whole message then fails and nothing is merged.
+        if ((t.len % 2) != 0) return false;
+        size_t n = t.len / 2;
+        m->has_junction_elements = true;
+        m->junction_element_count = 0;
+        for (size_t i = 0; i < n && i < kIap2MaxJunctionElements; ++i) {
+          m->junction_elements[i] = ReadBeI16(t.data + i * 2);
+          ++m->junction_element_count;
+        }
+        break;
+      }
+      case rgm::kJunctionElementExitAngle:
+        if (!AsI16(t, &m->junction_exit_angle)) return false;
+        m->has_junction_exit_angle = true;
+        break;
       case rgm::kLinkedLaneGuidanceInformation:
         if (!AsU16(t, &m->linked_lane_index)) return false;
         m->has_linked_lane = true;
@@ -461,6 +478,17 @@ Iap2Status RouteGuidanceModel::FeedMessage(const uint8_t* data, size_t len) {
       if (m.has_linked_lane) {
         slot->linked_lane_index = m.linked_lane_index;
         slot->has_linked_lane = true;
+      }
+      if (m.has_junction_elements) {
+        slot->junction_element_count = m.junction_element_count;
+        for (size_t i = 0; i < kIap2MaxJunctionElements; ++i) {
+          slot->junction_elements[i] = m.junction_elements[i];
+        }
+        slot->has_junction_elements = true;
+      }
+      if (m.has_junction_exit_angle) {
+        slot->junction_exit_angle = m.junction_exit_angle;
+        slot->has_junction_exit_angle = true;
       }
       if (m.after_road[0] != '\0') memcpy(slot->after_road, m.after_road, sizeof(slot->after_road));
       if (m.description[0] != '\0') memcpy(slot->description, m.description, sizeof(slot->description));
@@ -742,6 +770,38 @@ bool BuildWidgetUpdate(const RouteGuidanceModel& model, Iap2WidgetUpdate* out) {
     }
   }
 
+  // Details of the maneuver itself that the stock widget can use.
+  if (m != nullptr) {
+    // RoundaboutExitN is encoded as maneuver type 27 + N.
+    if (m->type >= 28 && m->type <= 46) {
+      out->roundabout_exit = (uint8_t)(m->type - 27);
+      out->has_roundabout_exit = true;
+    }
+    if (m->exit_info[0] != '\0') {
+      CopyString(out->exit_info, sizeof(out->exit_info),
+                 reinterpret_cast<const uint8_t*>(m->exit_info),
+                 strlen(m->exit_info));
+      out->has_exit_info = true;
+    }
+    if (m->description[0] != '\0') {
+      CopyString(out->maneuver_description, sizeof(out->maneuver_description),
+                 reinterpret_cast<const uint8_t*>(m->description),
+                 strlen(m->description));
+      out->has_maneuver_description = true;
+    }
+    if (m->has_junction_elements) {
+      out->junction_element_count = m->junction_element_count;
+      for (size_t i = 0; i < kIap2MaxJunctionElements; ++i) {
+        out->junction_elements[i] = m->junction_elements[i];
+      }
+      out->has_junction = true;
+    }
+    if (m->has_junction_exit_angle) {
+      out->junction_exit_angle = m->junction_exit_angle;
+      out->has_junction_exit_angle = true;
+    }
+  }
+
   out->valid = true;
   return true;
 }
@@ -750,13 +810,17 @@ bool BuildWidgetUpdate(const RouteGuidanceModel& model, Iap2WidgetUpdate* out) {
 // The exact request that makes the phone begin streaming route guidance:
 //   header      0x40 0x40 | length | message id
 //   param 0     component identifier (u16)
-//   params 1..3 empty flags: report source name, report supports-route-
-//               guidance, and that the head unit shows exit information.
+//   params 1..4 empty flags, each enabling one field the phone then sends:
+//               1 report the source app's name,
+//               2 report whether the source supports route guidance,
+//               3 that the head unit shows exit information (0x5202 p13),
+//               4 that the head unit wants the destination time-zone offset
+//                 (0x5201 p21) — without this flag the phone never sends it.
 // This is the head unit -> phone direction; the phone answers with
 // 0x5201/0x5202/0x5204, which FeedMessage() decodes.
 
 size_t BuildStartRouteGuidanceUpdates(uint16_t component_id, uint8_t* out, size_t capacity) {
-  const size_t total = 6 + 6 + 4 + 4 + 4;  // = 24 bytes
+  const size_t total = 6 + 6 + 4 + 4 + 4 + 4;  // = 28 bytes
   if (out == nullptr || capacity < total) return 0;
   size_t at = 0;
   out[at++] = 0x40;
@@ -771,7 +835,7 @@ size_t BuildStartRouteGuidanceUpdates(uint16_t component_id, uint8_t* out, size_
   out[at++] = 0x00;
   out[at++] = (uint8_t)(component_id >> 8);
   out[at++] = (uint8_t)(component_id & 0xff);
-  for (uint8_t id = 1; id <= 3; ++id) {
+  for (uint8_t id = 1; id <= 4; ++id) {
     out[at++] = 0x00;
     out[at++] = 0x04;  // empty value: just the 4-byte header
     out[at++] = 0x00;
