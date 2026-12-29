@@ -136,6 +136,7 @@ printf '4.5.6\n' > "$payload/versions/carplay-music-info"
 printf '7.8.9\n' > "$payload/versions/startstop-disable"
 printf '3.3.3\n' > "$payload/versions/comfort-warmup"
 printf '2.2.2\n' > "$payload/versions/cluster-nav-mirror"
+printf '0.2.0-test\n' > "$payload/versions/carplay-cluster-video"
 printf '// NwrState fixture\n' > "$payload/qml/NwrState.qml"
 printf '// CarPlayStatusBar fixture\n' > "$payload/qml/CarPlayStatusBar.qml"
 printf '// TemperatureControl fixture\n' > "$payload/qml/TemperatureControl.qml"
@@ -154,11 +155,16 @@ printf 'startstop binary fixture\n' > "$payload/service/nwr_startstop_service"
 printf 'warmup binary fixture\n' > "$payload/service/nwr_warmup_service"
 printf 'cluster nav observer fixture\n' > "$payload/cluster_nav_mirror.so"
 printf 'iap2 session tap fixture\n' > "$payload/nwr_iap2_tap.so"
+printf 'carplay video hook fixture\n' > "$payload/carplay_cluster_hook.so"
+printf 'cluster output fixture\n' > "$payload/cluster_output.so"
+printf 'carplay video decoder fixture\n' > "$payload/service/nwr_carplay_cluster_decoder"
 printf '<SFW/>\n' > "$payload/service/NacWaveRebornService.xml"
 printf '%s\n' '[Unit]' 'Description=NacWave Reborn test watcher' \
     > "$payload/service/nwr-startstop.service"
 printf '%s\n' '[Unit]' 'Description=NacWave Reborn test warmup watcher' \
     > "$payload/service/nwr-warmup.service"
+printf '%s\n' '[Unit]' 'Description=NacWave Reborn test carplay cluster decoder' \
+    > "$payload/service/nwr-carplay-cluster.service"
 
 # --- the test environment --------------------------------------------------
 
@@ -179,7 +185,7 @@ run_apply() {
 
 # --- 1. install the switch features ---------------------------------------
 
-run_apply --features "carplay-status-bar startstop-disable comfort-warmup cluster-nav-mirror"
+run_apply --features "carplay-status-bar startstop-disable comfort-warmup cluster-nav-mirror carplay-cluster-video"
 
 expect_file "$base/version" "the version is installed"
 check "$( [ "$(cat "$base/version")" = '9.9.9-test' ] && echo 1 || echo 0 )" \
@@ -251,6 +257,28 @@ expect_file "$root/etc/systemd/system/mms.service.d/restrict.conf" \
     "the multimedia service's own drop-in is left alone"
 expect_file "$root/etc/systemd/system/mms.service.d/ovip-plugin-std.conf" \
     "and so is its plugin drop-in"
+expect_line "$base/config/versions" "$(printf 'carplay-cluster-video\tCarPlay cluster video\t0.2.0-test')" \
+    "the versions file lists CarPlay cluster video with its version"
+expect_file "$base/lib/nwr_carplay_cluster_hook.so" \
+    "the CarPlay cluster video session hook is installed"
+expect_file "$base/lib/cluster_output.so" \
+    "the CarPlay cluster video output library is installed"
+check "$( [ -x "$base/bin/nwr_carplay_cluster_decoder" ] && echo 1 || echo 0 )" \
+    "the CarPlay cluster video decoder is installed executable"
+expect_file "$units/nwr-carplay-cluster.service" "the CarPlay cluster decoder unit is written"
+if [ -L "$wants/nwr-carplay-cluster.service" ]; then check 1 "the CarPlay cluster decoder unit is linked"; else check 0 "the CarPlay cluster decoder unit is linked"; fi
+expect_file "$root/etc/systemd/system/oip-pi-dipo.service.d/10-nwr-carplay-cluster-video.conf" \
+    "the CarPlay service drop-in is written"
+expect_contains "$root/etc/systemd/system/oip-pi-dipo.service.d/10-nwr-carplay-cluster-video.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_cluster_hook.so" \
+    "the CarPlay service drop-in preloads the session hook"
+expect_file "$root/etc/systemd/system/navapp.service.d/20-nwr-carplay-cluster-video.conf" \
+    "the cluster output drop-in is written"
+expect_contains "$root/etc/systemd/system/navapp.service.d/20-nwr-carplay-cluster-video.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/cluster_nav_mirror.so:/opt/nac_wave/lib/cluster_output.so" \
+    "the cluster output drop-in keeps the navigation observer preloaded too"
+check "$( [ -f "$root/etc/systemd/system/navapp.service.d/restrict.conf" ] && echo 1 || echo 0 )" \
+    "the unit's own navapp drop-in survives the cluster output drop-in"
 expect_file "$units/nwr-core.service" "the core service unit is written"
 expect_file "$units/nwr-startstop.service" "the watcher unit is written"
 if [ -L "$wants/nwr-core.service" ]; then check 1 "the core unit is linked"; else check 0 "the core unit is linked"; fi

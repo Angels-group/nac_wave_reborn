@@ -11,6 +11,7 @@
 
 #include "vpu_decoder.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,14 @@ struct VpuDecoder {
 
     int stride;                  /* frame buffer row stride */
     int fb_height;               /* frame buffer height (16-aligned) */
+
+    /* Pending Annex-B input for the streaming push API.  Bytes already
+     * copied into the VPU ring buffer are dropped from here. */
+    unsigned char *pending;
+    size_t pending_len;
+    size_t pending_off;
+    size_t pending_cap;
+    int seq_done;                /* initial info read, frame buffers set */
 };
 
 static void set_status(VpuDecStatus *out, VpuDecStatus v)
@@ -323,6 +332,150 @@ VpuDecStatus vpu_decoder_run(VpuDecoder *dec,
     return VPU_DEC_OK;
 }
 
+static int pending_append(VpuDecoder *dec, const unsigned char *data, size_t size)
+{
+    if (size == 0) {
+        return 0;
+    }
+    if (size > SIZE_MAX - dec->pending_len) {
+        return -1;
+    }
+    size_t need = dec->pending_len + size;
+    if (need > dec->pending_cap) {
+        size_t cap = dec->pending_cap ? dec->pending_cap : 64 * 1024;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) {
+                cap = need;
+                break;
+            }
+            cap *= 2;
+        }
+        unsigned char *np = realloc(dec->pending, cap);
+        if (!np) {
+            return -1;
+        }
+        dec->pending = np;
+        dec->pending_cap = cap;
+    }
+    memcpy(dec->pending + dec->pending_len, data, size);
+    dec->pending_len += size;
+    return 0;
+}
+
+static void pending_compact(VpuDecoder *dec)
+{
+    if (dec->pending_off == 0) {
+        return;
+    }
+    if (dec->pending_off == dec->pending_len) {
+        dec->pending_off = 0;
+        dec->pending_len = 0;
+        return;
+    }
+    if (dec->pending_off >= 4096 || dec->pending_len - dec->pending_off < 4096) {
+        size_t left = dec->pending_len - dec->pending_off;
+        memmove(dec->pending, dec->pending + dec->pending_off, left);
+        dec->pending_off = 0;
+        dec->pending_len = left;
+    }
+}
+
+static int feed_pending(VpuDecoder *dec, size_t *fed_now)
+{
+    *fed_now = 0;
+    pending_compact(dec);
+    while (dec->pending_off < dec->pending_len) {
+        size_t remain = dec->pending_len - dec->pending_off;
+        int n = feed_bitstream(dec, dec->pending + dec->pending_off,
+                               (Uint32)(remain > 0x7fffffffU ? 0x7fffffffU : remain));
+        if (n < 0) {
+            return -1;
+        }
+        if (n == 0) {
+            break; /* ring buffer full; the decoder will free room */
+        }
+        dec->pending_off += (size_t)n;
+        *fed_now += (size_t)n;
+    }
+    pending_compact(dec);
+    return 0;
+}
+
+VpuDecStatus vpu_decoder_push(VpuDecoder *dec,
+                              const unsigned char *data, size_t size,
+                              VpuFrameCallback cb, void *user)
+{
+    if (!dec || !dec->opened || (!data && size)) {
+        return VPU_DEC_ERR_PARAM;
+    }
+    if (pending_append(dec, data, size) != 0) {
+        return VPU_DEC_ERR_ALLOC;
+    }
+
+    size_t fed_now = 0;
+    if (feed_pending(dec, &fed_now) != 0) {
+        return VPU_DEC_ERR_DECODE;
+    }
+    if (!dec->seq_done) {
+        DecInitialInfo info;
+        memset(&info, 0, sizeof(info));
+        if (vpu_DecGetInitialInfo(dec->handle, &info) != RETCODE_SUCCESS) {
+            return VPU_DEC_OK; /* wait for more bytes of the sequence header */
+        }
+        if (info.picWidth == 0 || info.picHeight == 0) {
+            return VPU_DEC_ERR_SEQ;
+        }
+        VpuDecStatus st = allocate_frame_buffers(dec, &info);
+        if (st != VPU_DEC_OK) {
+            return st;
+        }
+        dec->seq_done = 1;
+    }
+
+    int have_new = (fed_now > 0);
+    for (int iter = 0; iter < 64; iter++) {
+        size_t more = 0;
+        if (feed_pending(dec, &more) != 0) {
+            return VPU_DEC_ERR_DECODE;
+        }
+        if (!have_new && more == 0) {
+            break; /* nothing new has entered the VPU ring buffer */
+        }
+        have_new = 0;
+
+        DecParam param;
+        memset(&param, 0, sizeof(param));
+        if (vpu_DecStartOneFrame(dec->handle, &param) != RETCODE_SUCCESS) {
+            return VPU_DEC_ERR_DECODE;
+        }
+        while (vpu_IsBusy()) {
+            vpu_WaitForInt(100);
+        }
+        DecOutputInfo out;
+        memset(&out, 0, sizeof(out));
+        if (vpu_DecGetOutputInfo(dec->handle, &out) != RETCODE_SUCCESS) {
+            return VPU_DEC_ERR_DECODE;
+        }
+        if (out.indexFrameDisplay >= 0) {
+            int stop = emit_frame(dec, &out, cb, user);
+            vpu_DecClrDispFlag(dec->handle, out.indexFrameDisplay);
+            if (stop) {
+                break;
+            }
+        }
+        if (out.indexFrameDecoded < 0) {
+            break; /* no complete frame in the bitstream yet */
+        }
+        /* A complete frame was decoded.  If the caller pushed more than one
+         * access unit (or the ring still has pending bytes), run another
+         * iteration; otherwise wait for the next push. */
+        if (dec->pending_len == 0) {
+            break;
+        }
+    }
+    return VPU_DEC_OK;
+}
+
 void vpu_decoder_destroy(VpuDecoder *dec)
 {
     if (!dec) {
@@ -350,5 +503,6 @@ void vpu_decoder_destroy(VpuDecoder *dec)
         vpu_UnInit();
         IOSystemShutdown();
     }
+    free(dec->pending);
     free(dec);
 }

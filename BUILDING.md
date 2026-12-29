@@ -186,6 +186,77 @@ device's library actually exports. Verify the result with the same
 should report only `libvpu.so.4` and `libc.so.6`, well within the target's
 glibc.
 
+## Building and testing the CarPlay cluster protocol core
+
+The session-side protocol pieces are plain C11 with no external
+dependencies, so they build and run on the host. From the repository root:
+
+```sh
+cc -std=c11 -Wall -Wextra -O2 \
+  -Ifeatures/carplay-cluster-video/src/carplay \
+  features/carplay-cluster-video/src/carplay/*.c \
+  features/carplay-cluster-video/tests/protocol_test.c \
+  -o /tmp/nwr_carplay_protocol_test
+/tmp/nwr_carplay_protocol_test
+```
+
+It runs 357 checks (SHA-512/HMAC/HKDF, AES-128-CTR, RFC 8439
+ChaCha20-Poly1305, stream key derivation, SPS dimensions, AVCC to Annex-B,
+AES and ChaCha screen-frame decryption and tamper rejection, bplist
+round-trip and the `/info` and `/setup` edits). The same sources compile for
+the target with:
+
+```sh
+for f in features/carplay-cluster-video/src/carplay/*.c; do
+  zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 \
+    -std=c11 -O2 -Wall -Wextra -c "$f" -o "/tmp/$(basename "$f").o"
+done
+```
+
+The library has no dependency on libcrypto, libglib or the firmware.
+
+## Building the CarPlay cluster video pipeline (hook, decoder daemon, overlay)
+
+All three artifacts are built by `install.sh` when `carplay-cluster-video` is
+chosen. The manual commands follow the same pattern as above; stage the
+unit's `libvpu.so.4`, `libEGL.so.1` and `libGLESv2.so.2` under linker-friendly
+names in `arm_libs/` first.
+
+```sh
+# 1. Session hook (LD_PRELOAD for oip-pi-dipo.service / conn_DigitalIPodOut):
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -marm \
+  -std=c11 -O2 -fPIC -shared \
+  -Ifeatures/carplay-cluster-video/src/carplay \
+  -Ifeatures/carplay-cluster-video/src/session \
+  features/carplay-cluster-video/src/carplay/*.c \
+  features/carplay-cluster-video/src/session/*.c \
+  -lpthread -ldl -o nwr_carplay_cluster_hook.so
+
+# 2. Decoder daemon (H.264 Unix socket -> VPU -> NV12 Unix socket):
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -marm \
+  -std=c11 -O2 -Ithird_party/imx-vpu \
+  features/carplay-cluster-video/src/decoder/vpu_decoder.c \
+  features/carplay-cluster-video/src/decoder/decoder_daemon.c \
+  -Larm_libs -lvpu -lpthread -o nwr_carplay_cluster_decoder
+
+# 3. Cluster output (LD_PRELOAD for navapp.service):
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -marm \
+  -std=c11 -O2 -fPIC -shared \
+  -Ithird_party/khronos \
+  -Ifeatures/carplay-cluster-video/src/cluster_output \
+  features/carplay-cluster-video/src/cluster_output/egl_hook.c \
+  features/carplay-cluster-video/src/cluster_output/gles_nv12.c \
+  features/carplay-cluster-video/src/cluster_output/frames_client.c \
+  -Larm_libs -lEGL -lGLESv2 -lpthread -ldl -o cluster_output.so
+```
+
+The session hook links only libc, libpthread, libdl and librt. The decoder
+daemon's `NEEDED` list is `libvpu.so.4` + `libc.so.6`. The overlay's list is
+`libGLESv2.so.2`, `libc.so.6` and `libdl.so.2` (EGL is reached by
+`dlsym(RTLD_NEXT, ...)`). The hook contains the runtime key-capture scanner
+(`src/session/key_capture.c`); it is ARM-specific and intentionally has no
+fixed offsets.
+
 ## Building an EGL/GLES interposer (the cluster output)
 
 The `carplay-cluster-video` cluster output is an `LD_PRELOAD` library that
@@ -207,6 +278,7 @@ zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 \
   -Ifeatures/carplay-cluster-video/src/cluster_output \
   features/carplay-cluster-video/src/cluster_output/egl_hook.c \
   features/carplay-cluster-video/src/cluster_output/gles_nv12.c \
+  features/carplay-cluster-video/src/cluster_output/frames_client.c \
   -Larm_libs -lEGL -lGLESv2 -lpthread -ldl \
   -o cluster_output.so
 ```

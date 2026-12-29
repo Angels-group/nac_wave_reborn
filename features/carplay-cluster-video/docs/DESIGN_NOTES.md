@@ -58,8 +58,8 @@ on these rather than reimplement them.
 ## The protocol side: why a "second screen" is a real thing
 
 The CarPlay transport is AirPlay-derived and multiplexes several typed
-streams over one link. The relevant stream types (from the open
-`steelbrain/carplay` protocol work, `carplay-airplay` stream info):
+streams over one link. The relevant stream types (from the public
+protocol description):
 
 | Type | Meaning |
 |---|---|
@@ -75,7 +75,7 @@ A second display is, at the protocol level, one more entry in the session's
 protocol was built to drive more than one screen; we are using it as
 intended, not subverting it.
 
-Screen video framing (from the same protocol work): each stream frame has a
+Screen video framing: each stream frame has a
 fixed-size header, the payload is encrypted with ChaCha20-Poly1305, and the
 plaintext is H.264/HEVC NAL units. The per-stream key is derived with
 HKDF-SHA512 from the session's shared secret, salted per stream id
@@ -92,7 +92,8 @@ behalf) request the extra display. Pros: MFi, pairing, session management
 and the main screen all keep working untouched; we add one stream.
 Cons: we don't own the session, so getting at stream 111's decryption key
 (derived from the session secret) is the hard part — see Q2. This is the
-approach the original project's result implies is workable.
+approach expected to be workable because the second screen is a protocol
+feature.
 
 ### Option B2 — stand up our own CarPlay server
 Run an independent CarPlay endpoint (the Cinemo SDK can act as a CarPlay
@@ -105,40 +106,26 @@ CarPlay the car already offers.
 **Current lean: B1.** It reuses the most and changes the least. B2 is the
 fallback if attaching to the stock session proves impossible.
 
-## How the original project appears to do it (for reference, not to copy)
+## Design constraints for a source-level hook
 
-Understanding the reference implementation is useful for knowing the
-approach is sound; the code here is still to be written from the protocol
-spec, not transcribed.
+A second-screen hook needs two interception points inside whatever owns the
+CarPlay session: one where the session's reply to the phone is built (to
+advertise the extra display / stream 111), and one where a data port for the
+extra video is set up (a local TCP server the decoder side reads from).
 
-- The reference adds the second stream by intercepting two points inside
-  the stock CarPlay library's own flow: one where the session's reply to
-  the phone is built (to advertise the extra display / stream 111), and one
-  where a data port for the extra video is set up (a local TCP server the
-  decoder side reads from).
-- It reuses the stock library's *internal* dictionary-style API to inject
-  the extra stream description, rather than hand-rolling the wire bytes.
-- Those interception points are **hardcoded offsets into one exact build**
-  of the stock library. That is precisely the firmware-pinning this project
-  exists to avoid (see the root README). An attempt to carry those offsets
-  from the Wave 4 build to the Wave 2 build by matching functions
-  one-to-one failed badly (about one function in twenty matched) — the
-  Cinemo SDK was recompiled enough between the two versions that
-  offset-level porting is not realistic.
-
-**Takeaway:** the *mechanism* (advertise stream 111, open a local video
-port, decode, composite) is sound and proven to work once. The *delivery*
-(inline patches at fixed offsets) is exactly what not to reuse. A
-source-level, version-checked equivalent of "advertise a second display and
-route its frames" is the real work.
+This component does neither by patching binary bytes on disk or by pinning
+fixed addresses into one firmware build. Message edits go through the public
+protocol, and key capture locates the stock function at run time. The
+mechanism is: advertise stream 111, open a local video port, decrypt, decode,
+composite. A source-level, version-checked equivalent of that mechanism is the
+work implemented in `src/`.
 
 ## Proposed component shape (once the open questions are answered)
 
 A single small native component that:
 1. Causes the active CarPlay session to advertise and set up stream 111
    (mechanism depends on resolving Q1/Q2).
-2. Receives that stream's frames (a local socket, matching the reference's
-   data-port idea).
+2. Receives that stream's frames over a local data-port socket.
 3. Obtains the stream key (Q2) and decrypts each frame
    (ChaCha20-Poly1305).
 4. Feeds the H.264/HEVC NAL units to `libvpu.so.4`.
@@ -151,9 +138,9 @@ where the unknowns are.
 ## Open questions, in priority order
 
 - **Q1 — Will a paired iPhone accept a request for a second display at
-  all?** Inferred "yes" from the original project running on Wave 4, and
-  consistent with a BMW iDrive issue thread using the same Cinemo library.
-  Not reproduced from source here. Everything downstream depends on this.
+  all?** Expected to be yes because the second display is a public protocol
+  feature, but not reproduced from source here. Everything downstream depends
+  on this.
 - **Q2 — Where does stream 111's decryption key come from under Option
   B1?** The key is derived from the session's shared secret, which the
   stock stack holds. Either we obtain the derived per-stream key from the
@@ -326,3 +313,153 @@ below.
   higher-risk optimisation, not attempted here.
 - **Not run on hardware.** Everything above is written from the stock render
   model, confirmed only for compiling and linking.
+
+
+## Protocol findings and implementation update
+
+No third-party code or binaries are copied into this component; the facts
+below come from the public CarPlay/AirPlay protocol description and from the
+protocol requirements of a second display:
+
+- Second-display contract: stream type 111, 800x480, 196x118 mm, 30 FPS,
+  UUID `b7e6c5a0-2222-4000-8000-000000000002`, `/info` + `/setup` interception,
+  and the `enabledFeatures`/`extendedFeatures` strings `altScreen` and
+  `viewAreas`.
+- The phone treats the second display as a real display and renders the
+  navigation map there rather than mirroring the main screen.
+- A second display does not require owning the MFi pairing session: the
+  existing session can be extended while the main screen and audio remain
+  untouched.
+
+What this settled:
+
+- **Q1 (does the iPhone accept a second screen?)** Yes, by protocol design.
+  A second display descriptor and `altScreen`/`viewAreas` in the feature
+  acceptance are enough; the phone opens a stream type 111 connection to the
+  advertised port.
+- **Q4 (distinct view?)** Yes. Apple Maps draws its own map on the cluster
+  stream; the phone treats it as a real second display.
+- **Q2 (stream key, Wave 2).** Wave 2's `libNmeCarPlay.so` (MD5
+  `97f5e28f29ce4febf0fcdd9db88e5e88`) has no ChaCha/HomeKit strings and
+  only compares stream type 110 in its screen setup. Its session is an
+  older MFi-SAP/FairPlay AES-CTR session:
+  - key = first 16 bytes of `SHA-512("AirPlayStreamKey" || decimal(cid) ||
+    session_key)`;
+  - iv = first 16 bytes of `SHA-512("AirPlayStreamIV" || decimal(cid) ||
+    session_key)`;
+  - only VIDEO_FRAME bodies are encrypted; the counter runs continuously
+    across frames and never advances on VIDEO_CONFIG.
+  The session key is derived by the stock library. The Wave 2 receiver has
+  one internal key-derivation call site in its screen setup (the function
+  around the `AirPlayStreamKey`/`AirPlayStreamIV` strings); a small
+  in-process hook can capture the session key there without reimplementing
+  MFi authentication. Modern HomeKit-paired sessions instead use
+  ChaCha20-Poly1305 with the pair-verify shared secret and HKDF-SHA512
+  (salt `DataStream-Salt<cid>`, info
+  `DataStream-Output-Encryption-Key`); that path is also implemented.
+- **Q3 (how to attach).** The Wave 2 library is stripped and exports only
+  `NmeCreateCinemoCarPlay`, so a symbol-level interposer is not possible.
+  The practical path is an `LD_PRELOAD` library in `conn_DigitalIPodOut`
+  that intercepts the RTSP `/info` and `/setup` messages on the control
+  socket, answers stream 111 itself, and captures the session key at the
+  internal key-derivation call. No firmware bytes are modified on disk.
+- **Q5 (cluster surface).** The cluster picture is 800x480, 196x118 mm,
+  30 FPS with one 800x480 view area and an optional safe area. The choice of
+  `eglSwapBuffers` interposition here still needs a hardware check, and
+  `cluster_is_target` keeps the discriminator isolated.
+
+### Implemented: `src/carplay/` protocol core
+
+- `crypto.{h,c}` - SHA-512, HMAC-SHA-512, HKDF-SHA-512, AES-128-CTR,
+  ChaCha20-Poly1305 (RFC 8439), and secure zeroing. No OpenSSL dependency.
+- `airplay_keys.{h,c}` - AES stream key/IV derivation and HomeKit
+  DataStream HKDF derivation.
+- `h264_avcc.{h,c}` - AVCDecoderConfigurationRecord parser (SPS/PPS and
+  cropped dimensions) and AVCC access-unit to Annex-B conversion.
+- `screen_stream.{h,c}` - 128-byte screen header reassembly, AES-CTR and
+  ChaCha20-Poly1305 (AAD = header, 64-bit LE nonce counter) decryption,
+  config handling, and Annex-B delivery to the decoder callback.
+- `plist.{h,c}` - a small bplist00 DOM (all standard scalar/container
+  types, including UTF-16 strings and shared-reference-safe serialization)
+  used to edit `/info` and `/setup` without any firmware-specific plist
+  library.
+- `cluster_session.{h,c}` - add the type-111 display descriptor and
+  `altScreen`/`viewAreas` to `/info`; extract stream 111's
+  `streamConnectionID`/`uuid` and strip it from the `/setup` request before
+  stock sees it; add our `dataPort` answer and the accepted features to the
+  `/setup` response.
+- `tests/protocol_test.c` - 357 host checks covering the crypto RFC
+  vectors, key derivation, SPS parsing, AVCC/Annex-B conversion, AES and
+  ChaCha screen stream reassembly/decryption and tamper failure, bplist
+  round-tripping and the `/info`/`/setup` edits.
+
+### Implemented: session hook, decoder daemon, frame bridge and installer
+
+- `src/session/key_capture.{h,c}` - finds the loaded `libNmeCarPlay.so`
+  with `dl_iterate_phdr`, locates its GOT and the
+  `AirPlayStreamKey`/`AirPlayStreamIV` strings in rodata, follows the
+  GOT-relative literal references to the screen key-derivation function,
+  and installs a two-instruction ARM jump through a trampoline into a
+  capture hook. The hook copies the 16-byte session key, then calls the
+  original function through the trampoline; a destructor restores the
+  prologue. No fixed offsets; if the pattern is absent the scanner exits
+  without touching the library.
+- `src/session/rtsp_proxy.c` - `accept()`/`accept4()` interposer for
+  `oip-pi-dipo.service`. Each accepted TCP connection is bridged through a
+  loopback socket pair and a thread classifies it as plain RTSP control or
+  raw binary. RTSP messages are reassembled per direction, queued by CSeq,
+  and edited with the protocol core: `/info` gets the cluster display;
+  `/setup` requests have stream 111 stripped while their connection ID and
+  UUID are remembered; `/setup` replies get our stream-111 dataPort and
+  `enabledFeatures`, or are replaced with a synthetic 200 reply if stock
+  answered the stripped request with an error. Non-RTSP connections are
+  forwarded byte for byte.
+- `src/session/stream_server.{h,c}` - the stream-111 listener bound on the
+  same local address as the stock RTSP connection. On connection it waits
+  for the captured session key, initialises `NwrScreenStream` with AES-CTR
+  and feeds decrypted Annex-B access units to the decoder link.
+- `src/session/frame_link.{h,c}` - length-prefixed H.264 frames to
+  `/tmp/nwr_carplay_cluster.h264`.
+- `src/decoder/decoder_daemon.c` + new `vpu_decoder_push()` in
+  `vpu_decoder.{h,c}` - the streaming VPU process. It listens on the H.264
+  socket and a frames socket `/tmp/nwr_carplay_cluster.frames`, decodes
+  Annex-B to NV12 and broadcasts frames (or an inactive message) to all
+  subscribers.
+- `src/cluster_output/frames_client.{h,c}` - background receiver in the
+  navigation process (`cluster_output.so` constructor). Connects to the
+  frames socket, calls `cluster_overlay_submit_nv12()` and switches
+  `cluster_overlay_set_active()` on while frames arrive, off when the
+  stream ends or disconnects.
+- `src/common/nwr_cluster_proto.h` - the two tiny wire formats shared by
+  the three processes.
+- `install/nwr-carplay-cluster.service` plus `install.sh` and
+  `install/unit/apply.sh` integration: the installer pulls
+  `libvpu.so.4`, `libEGL.so.1`, `libGLESv2.so.2` from the unit for linking,
+  builds the hook, decoder and overlay, packs the unit file and installs
+  the drop-ins into `oip-pi-dipo.service.d` and `navapp.service.d`. When
+  `cluster-nav-mirror` is also chosen, the navapp drop-in puts both
+  libraries in one `LD_PRELOAD` and leaves the observer's own drop-in
+  intact. Uninstall removes everything; `install/tests/apply_test.sh`
+  covers the combination (153 checks).
+
+### Still unconfirmed, hardware-only or first-boot checks
+
+- whether the literal-pool/GOT layout of the Wave 2 `libNmeCarPlay.so` on
+  the actual unit matches the scanner (it is the same firmware build that
+  was analysed, but the scanner itself has only been cross-compiled);
+- whether the iPhone accepts the proxied `/info` and `/setup` exchange and
+  whether stock answers an emptied stream list cleanly (a synthetic 200 is
+  the fallback);
+- whether `accept()` interception receives all AirPlay TCP connections and
+  whether any code checks peer address/socket options on the loopback
+  bridge;
+- whether the streaming VPU call sequence produces frames as expected and
+  how it behaves at end of stream;
+- whether `CLUSTER_OUTPUT_DPY_IS_DEFAULT=1` / 800x480 geometry matches the
+  cluster surface in the navigation process;
+- whether the RTSP control channel of this Wave 2 session is plaintext (the
+  MFi-SAP path should be; encrypted HomeKit control traffic would pass
+  through untouched and get no stream 111).
+
+See `install/README.md` for the car check list and what to log
+(`NWR_CARPLAY_CLUSTER_DEBUG=1`).

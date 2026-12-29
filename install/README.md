@@ -41,18 +41,22 @@ of as a firmware that does not match.
    and the state behind the switches, and without it nothing else works. The
    choosable features are `carplay-status-bar`, `startstop-disable` (Auto
    disable Start-Stop), `comfort-warmup` (Comfort warm-up), `carplay-music-info`
-   and `cluster-nav-mirror` (the cluster navigation observer); they start from
-   *all switched on*; toggling is by number.
+   `cluster-nav-mirror` (the cluster navigation observer) and
+   `carplay-cluster-video` (the iPhone's CarPlay map picture on the cluster);
+   they start from *all switched on*; toggling is by number.
 3. **Build what the target needs.** First the tools above are checked and, if
    needed, installed; then the core service is always cross-compiled with the
    toolchain in `BUILDING.md` (`zig`, targeting `arm-linux-gnueabi.2.11` /
    `cortex_a9`), because the core owns the page and every setting regardless of
    which features are chosen. Choosing `startstop-disable` builds the
    Start-Stop watcher as well, `comfort-warmup` the Comfort warm-up watcher,
-   `carplay-music-info` its library and `cluster-nav-mirror` both of its
-   libraries — the observer and the session tap. The observer's linker needs
-   the unit's own glib, so it is copied from the unit once and kept in
-   `build/` (not committed); the tap needs nothing but libc.
+   `carplay-music-info` its library, `cluster-nav-mirror` both of its
+   libraries — the observer and the session tap — and
+   `carplay-cluster-video` its session hook, decoder daemon and cluster output
+   interposer. The observer's linker needs the unit's own glib, so it is copied
+   from the unit once and kept in `build/` (not committed); the video feature
+   similarly pulls `libvpu.so.4`, `libEGL.so.1` and `libGLESv2.so.2` from the
+   unit for linking; the tap needs nothing but libc.
 4. **Send the payload** to the unit's `/tmp/nwr-install`.
 5. **Run the unit side** (`install/unit/apply.sh`), which does the actual work.
 6. **Report** what is installed, what is switched on, and what is left to do (a
@@ -87,6 +91,10 @@ test below checks exactly that). A copy of every file touched is kept in
 | `/opt/nac_wave/lib/nwr_iap2_tap.so` | the iAP2 session tap, present only when that feature was chosen |
 | the root filesystem's partition | `etc/systemd/system/navapp.service.d/10-nwr-cluster-nav-mirror.conf` — the drop-in that loads the observer into the unit's own navigation app; the unit's own drop-ins in that directory are never touched |
 | the root filesystem's partition | `etc/systemd/system/mms.service.d/10-nwr-iap2-tap.conf` — the drop-in that loads the tap into the process the multimedia service starts (the one that owns the phone's USB link); the unit's own drop-ins in that directory are never touched |
+| `/opt/nac_wave/lib/nwr_carplay_cluster_hook.so` | the CarPlay cluster video session hook, present only when that feature was chosen |
+| `/opt/nac_wave/lib/cluster_output.so` | the cluster output interposer, present only when that feature was chosen |
+| `/opt/nac_wave/bin/nwr_carplay_cluster_decoder` | the hardware VPU decoder daemon, present only when that feature was chosen |
+| the root filesystem's partition | `etc/systemd/system/nwr-carplay-cluster.service` + its `basic.target.wants` link, `etc/systemd/system/oip-pi-dipo.service.d/10-nwr-carplay-cluster-video.conf`, `etc/systemd/system/navapp.service.d/20-nwr-carplay-cluster-video.conf` — the decoder unit and the two preload drop-ins; the unit's own drop-ins are never touched |
 
 The installation is **idempotent**: running it again refreshes the files and
 leaves the marks where they are. A block is inserted when its own first line is
@@ -185,6 +193,14 @@ they matter:
    neighbouring buttons do not move; with three rows on the page, check both
    switches and that the version row's information mark is where it should be and
    opens the versions view on a unit.
+9. **CarPlay cluster video.** Three pieces and two drop-ins, none ever tried
+   on a unit: whether the runtime key-capture scanner finds the stock
+   `libNmeCarPlay.so` pattern, whether the RTSP proxy's `/info`/`/setup`
+   changes are accepted by the iPhone, whether the streaming VPU daemon
+   produces NV12 frames, and whether the overlay's default-display/800x480
+   discriminator matches the navigation app's cluster swap. Turning stream
+   111 off is a single drop-in removal; the full list is in
+   `features/carplay-cluster-video/docs/DESIGN_NOTES.md`.
 
 ## Trying it on a car
 
@@ -195,6 +211,20 @@ about it can only be settled on the vehicle: whether the phone emits Route
 Guidance for the navigation app in use, and whether its session accepts what
 the tap adds to the car's own identification. Both are described in
 `features/cluster-nav-mirror/docs/DESIGN_NOTES.md`.
+
+The CarPlay cluster video feature likewise switches itself on through two
+preload drop-ins and one decoder unit. `NWR_CARPLAY_CLUSTER_DEBUG=1` is set
+on the CarPlay drop-in, so `journalctl -u oip-pi-dipo` shows the RTSP edits,
+key-capture result and stream 111 connection; `journalctl -u
+nwr-carplay-cluster` shows the decoder daemon. If nothing appears on the
+cluster, first check that the hook was loaded at all
+(`journalctl -u oip-pi-dipo | grep nwr-carplay`), then whether the session
+key was captured (`session key captured`), then whether the phone connected
+to our stream 111 listener (`stream 111 client connected`). To take only the
+video feature out, delete the two drop-ins and
+`/etc/systemd/system/nwr-carplay-cluster.service` (plus its
+`basic.target.wants` link) and run `systemctl daemon-reload`; the stock unit
+files are never modified.
 
 What the installation turns on, and where:
 
@@ -263,6 +293,10 @@ libraries out of the two processes; the stock unit files are never touched.
 ```sh
 sh install/tests/patch_test.sh          # the marked-block logic: insert, idempotence, unpatch
 sh install/tests/apply_test.sh          # unit-side install, deselect, status and uninstall in a fake tree
+cc -std=c11 -Wall -Wextra -O2 -Ifeatures/carplay-cluster-video/src/carplay \
+   features/carplay-cluster-video/src/carplay/*.c \
+   features/carplay-cluster-video/tests/protocol_test.c \
+   -o /tmp/nwr_carplay_protocol_test && /tmp/nwr_carplay_protocol_test
 cc -std=c11 -Wall -Wextra -O2 features/nacwavereborn-core/src/service/nwr_state.c \
    features/nacwavereborn-core/tests/nwr_state_test.c -o /tmp/nwr_state_test && /tmp/nwr_state_test
 cc -std=c11 -Wall -Wextra -O2 features/startstop-disable/src/service/nwr_startstop_logic.c \
@@ -287,8 +321,9 @@ match fails without touching the file, and that the emergency copy is kept.
 `apply_test.sh` runs `apply.sh` against a fake unit tree and a stub
 `systemctl`, covering installation of every feature, idempotence, deselecting
 each feature, `--status`, and `--uninstall` (including the watcher units and
-binaries, the cluster observer's library and preload drop-in, the configured
-defaults and the session state). The state test covers the core's state files,
+binaries, the cluster observer's library and preload drop-in, the CarPlay
+cluster video hook/decoder/overlay files and both of its drop-ins, the
+configured defaults and the session state). The state test covers the core's state files,
 the Start-Stop logic test covers startup grace, pulses, feedback, bounded
 retries, backoff, unknown status and turning the setting off mid-pulse, the
 Comfort warm-up logic test covers the cold-start engagement, the recirculation

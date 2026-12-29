@@ -55,9 +55,13 @@ firmware builds, whereas an app-internal function is a moving target.
   (`cluster_is_target` in `egl_hook.c`) with a couple of env-selectable
   strategies, to be reduced to the single correct one once confirmed on a
   device. See `../../docs/DESIGN_NOTES.md`.
-- **Also open: the `carplay_active` signal.** `cluster_overlay_set_active`
-  must be driven by the CarPlay side (an active cluster video stream); that
-  wiring is not built yet.
+- The frame hand-off is now wired end to end: `frames_client.c` runs a
+  background thread (started from the library constructor) that connects to
+  the decoder daemon's Unix socket `/tmp/nwr_carplay_cluster.frames`,
+  receives NV12 frames, submits them with `cluster_overlay_submit_nv12` and
+  drives `cluster_overlay_set_active(1)` while frames arrive and `0` when
+  the stream ends. `CLUSTER_OUTPUT_FRAMES_SOCKET` overrides the path and
+  `CLUSTER_OUTPUT_DISABLE=1` stops the thread from starting.
 - Nothing here has run on an actual head unit.
 
 ## Files
@@ -66,5 +70,7 @@ firmware builds, whereas an app-internal function is a moving target.
   frame, turn the override on/off.
 - `egl_hook.c` — the interposed EGL entry points and the override state.
 - `gles_nv12.{h,c}` — the GLES2 NV12→RGB full-viewport draw.
+- `frames_client.{h,c}` — the decoder-socket receiver thread that feeds the
+  staging API and toggles the override.
 
 Read `../../docs/DESIGN_NOTES.md` before extending or porting any of this.

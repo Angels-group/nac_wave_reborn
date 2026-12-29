@@ -21,6 +21,7 @@
 
 #define _GNU_SOURCE
 #include "cluster_overlay.h"
+#include "frames_client.h"
 #include "gles_nv12.h"
 
 #include <dlfcn.h>
@@ -84,6 +85,12 @@ static EGLDisplay g_cluster_dpy = EGL_NO_DISPLAY;
 static EGLDisplay g_default_dpy = EGL_NO_DISPLAY;
 
 static GlesNv12 *g_renderer; /* created lazily in the cluster context */
+
+__attribute__((constructor))
+static void nwr_cluster_output_init(void)
+{
+    cluster_frames_client_start();
+}
 
 /* ---- public control API ---- */
 

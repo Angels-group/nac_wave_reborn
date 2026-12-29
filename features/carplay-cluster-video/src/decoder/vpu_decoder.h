@@ -65,12 +65,25 @@ VpuDecoder *vpu_decoder_create(VpuDecStatus *status);
 /*
  * Feed the whole Annex-B stream in `data`/`size`, decoding frame by frame
  * and invoking `cb` for each. This is the simple "decode a file" entry
- * point for the bench test; the streaming/push API comes later when the
- * CarPlay side is wired in. Returns VPU_DEC_OK on a clean end of stream.
+ * point for the bench test. Returns VPU_DEC_OK on a clean end of stream.
  */
 VpuDecStatus vpu_decoder_run(VpuDecoder *dec,
                              const unsigned char *data, size_t size,
                              VpuFrameCallback cb, void *user);
+
+/*
+ * Streaming entry point: push one chunk of Annex-B (normally one access
+ * unit, with SPS/PPS in front) and invoke `cb` for every frame that becomes
+ * available.  The first chunk must carry the sequence header (SPS/PPS);
+ * chunks may be any size and are buffered until the VPU has room.  The
+ * stream is expected to be continuous until the caller destroys the decoder
+ * (a new CarPlay SETUP creates a fresh decoder).
+ * Returns VPU_DEC_OK on success, or a VPU_DEC_ERR_* code.  Not yet run on
+ * hardware: VPU behaviour on short/partial access units is the main unknown.
+ */
+VpuDecStatus vpu_decoder_push(VpuDecoder *dec,
+                              const unsigned char *data, size_t size,
+                              VpuFrameCallback cb, void *user);
 
 /* Release everything. Safe to call with NULL. */
 void vpu_decoder_destroy(VpuDecoder *dec);

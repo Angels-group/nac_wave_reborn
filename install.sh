@@ -62,7 +62,7 @@ NWR_REBOOT=0
 NWR_DRY=0
 
 CORE=core
-KNOWN_FEATURES="carplay-status-bar startstop-disable comfort-warmup carplay-music-info cluster-nav-mirror"
+KNOWN_FEATURES="carplay-status-bar startstop-disable comfort-warmup carplay-music-info cluster-nav-mirror carplay-cluster-video"
 
 say() { echo "[NWR] $*"; }
 die() { echo "[NWR] ERROR: $*" >&2; exit 1; }
@@ -195,6 +195,7 @@ feature_title() {
         comfort-warmup) echo "Comfort warm-up: keep the cabin from blowing cold air while the engine warms" ;;
         carplay-music-info) echo "the track title/album/artist on the cluster  [library only: nothing calls it yet]" ;;
         cluster-nav-mirror) echo "the phone's turn-by-turn on the cluster  [two libraries, switched on; never tried on a unit]" ;;
+        carplay-cluster-video) echo "the iPhone's CarPlay map picture on the cluster  [hook + decoder + overlay; never tried on a unit]" ;;
         *) echo "$1" ;;
     esac
 }
@@ -297,6 +298,13 @@ need_music_info() {
     return 1
 }
 
+need_carplay_video() {
+    for f in $NWR_FEATURES; do
+        [ "$f" = carplay-cluster-video ] && return 0
+    done
+    return 1
+}
+
 # Everything the build needs, on this computer. Missing pieces are installed
 # here rather than reported, so that a first run does not stop half way.
 missing_tools() {
@@ -380,6 +388,16 @@ else
             run "cat /usr/lib/$lib" > "$LIBS/$base" 2>/dev/null || die "cannot read /usr/lib/$lib on the unit"
         done
         say "kept in $LIBS"
+    fi
+
+    if need_carplay_video; then
+        for lib in libvpu.so.4 libEGL.so.1 libGLESv2.so.2; do
+            base=$(echo "$lib" | sed 's/\.so\..*/.so/')
+            if [ ! -f "$LIBS/$base" ]; then
+                say "copying the unit's $lib for the link ..."
+                run "cat /usr/lib/$lib" > "$LIBS/$base" 2>/dev/null || die "cannot read /usr/lib/$lib on the unit"
+            fi
+        done
     fi
 
     CFLAGS_TARGET="-target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c11 -O2"
@@ -469,6 +487,38 @@ else
             -o "$BUILD_DIR/carplay_music_info.so"
         say "built $BUILD_DIR/carplay_music_info.so"
     fi
+
+    if need_carplay_video; then
+        say "building the CarPlay cluster video session hook ..."
+        zig cc $CFLAGS_TARGET -marm -fPIC -shared -O2 -s \
+            -I"$HERE/features/carplay-cluster-video/src/carplay" \
+            -I"$HERE/features/carplay-cluster-video/src/session" \
+            "$HERE"/features/carplay-cluster-video/src/carplay/*.c \
+            "$HERE"/features/carplay-cluster-video/src/session/*.c \
+            -lpthread -ldl \
+            -o "$BUILD_DIR/nwr_carplay_cluster_hook.so"
+        say "built $BUILD_DIR/nwr_carplay_cluster_hook.so"
+
+        say "building the CarPlay cluster video decoder daemon ..."
+        zig cc $CFLAGS_TARGET -marm -O2 -s \
+            -I"$HERE/third_party/imx-vpu" \
+            "$HERE/features/carplay-cluster-video/src/decoder/vpu_decoder.c" \
+            "$HERE/features/carplay-cluster-video/src/decoder/decoder_daemon.c" \
+            -L"$LIBS" -lvpu -lpthread \
+            -o "$BUILD_DIR/nwr_carplay_cluster_decoder"
+        say "built $BUILD_DIR/nwr_carplay_cluster_decoder"
+
+        say "building the cluster output interposer ..."
+        zig cc $CFLAGS_TARGET -marm -O2 -s -fPIC -shared \
+            -I"$HERE/third_party/khronos" \
+            -I"$HERE/features/carplay-cluster-video/src/cluster_output" \
+            "$HERE/features/carplay-cluster-video/src/cluster_output/egl_hook.c" \
+            "$HERE/features/carplay-cluster-video/src/cluster_output/gles_nv12.c" \
+            "$HERE/features/carplay-cluster-video/src/cluster_output/frames_client.c" \
+            -L"$LIBS" -lEGL -lGLESv2 -lpthread -ldl \
+            -o "$BUILD_DIR/cluster_output.so"
+        say "built $BUILD_DIR/cluster_output.so"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -496,12 +546,14 @@ pack() {
     cp "$HERE"/features/startstop-disable/VERSION "$STAGE/versions/startstop-disable"
     cp "$HERE"/features/comfort-warmup/VERSION "$STAGE/versions/comfort-warmup"
     cp "$HERE"/features/cluster-nav-mirror/VERSION "$STAGE/versions/cluster-nav-mirror"
+    cp "$HERE"/features/carplay-cluster-video/VERSION "$STAGE/versions/carplay-cluster-video"
     cp "$HERE"/features/carplay-status-bar/install/statusbar.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/page-overlay.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/entry.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/src/service/NacWaveRebornService.xml "$STAGE/service/"
     cp "$HERE"/features/startstop-disable/install/nwr-startstop.service "$STAGE/service/"
     cp "$HERE"/features/comfort-warmup/install/nwr-warmup.service "$STAGE/service/"
+    cp "$HERE"/features/carplay-cluster-video/install/nwr-carplay-cluster.service "$STAGE/service/"
 
     if [ -f "$BUILD_DIR/nwr_core_service" ]; then
         cp "$BUILD_DIR/nwr_core_service" "$STAGE/service/"
@@ -520,6 +572,15 @@ pack() {
     fi
     if need_cluster_nav && [ -f "$BUILD_DIR/nwr_iap2_tap.so" ]; then
         cp "$BUILD_DIR/nwr_iap2_tap.so" "$STAGE/nwr_iap2_tap.so"
+    fi
+    if need_carplay_video && [ -f "$BUILD_DIR/nwr_carplay_cluster_hook.so" ]; then
+        cp "$BUILD_DIR/nwr_carplay_cluster_hook.so" "$STAGE/carplay_cluster_hook.so"
+    fi
+    if need_carplay_video && [ -f "$BUILD_DIR/nwr_carplay_cluster_decoder" ]; then
+        cp "$BUILD_DIR/nwr_carplay_cluster_decoder" "$STAGE/service/nwr_carplay_cluster_decoder"
+    fi
+    if need_carplay_video && [ -f "$BUILD_DIR/cluster_output.so" ]; then
+        cp "$BUILD_DIR/cluster_output.so" "$STAGE/cluster_output.so"
     fi
 
     (cd "$STAGE" && tar -cf - .) | gzip -9 > "$BUILD_DIR/payload.tar.gz"

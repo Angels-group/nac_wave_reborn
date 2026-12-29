@@ -86,6 +86,10 @@ nwr_versions_write() {
         printf 'cluster-nav-mirror\tCluster nav mirror\t%s\n' \
             "$(nwr_version_of cluster-nav-mirror)" >> "$file"
     fi
+    if have_feature carplay-cluster-video; then
+        printf 'carplay-cluster-video\tCarPlay cluster video\t%s\n' \
+            "$(nwr_version_of carplay-cluster-video)" >> "$file"
+    fi
     nwr_say "versions: $file"
 }
 
@@ -445,6 +449,128 @@ nwr_cluster_nav_remove() {
 }
 
 # ---------------------------------------------------------------------------
+# CarPlay cluster video (session hook + decoder daemon + cluster overlay)
+#
+# Three pieces, all installed together when the feature is chosen:
+#   - nwr_carplay_cluster_hook.so loaded into oip-pi-dipo.service: answers the
+#     phone's /info and /setup with a second display and stream 111, captures
+#     the session AES key from the stock receiver and decrypts the stream
+#   - nwr_carplay_cluster_decoder (a unit): turns Annex-B H.264 into NV12 on
+#     the hardware VPU and publishes frames on a Unix socket
+#   - cluster_output.so loaded into navapp.service: draws those frames on the
+#     cluster EGL surface through eglSwapBuffers
+#
+# Nothing here has been tried on a car. The key-capture scanner and wire proxy
+# are written not to touch anything if the stock CarPlay library differs from
+# what they expect; see features/carplay-cluster-video/README.md.
+# ---------------------------------------------------------------------------
+
+nwr_carplay_video_hook_lib() { echo "$NWR_LIB_DIR/nwr_carplay_cluster_hook.so"; }
+nwr_carplay_video_output_lib() { echo "$NWR_LIB_DIR/cluster_output.so"; }
+nwr_carplay_video_decoder_bin() { echo "$NWR_BIN_DIR/nwr_carplay_cluster_decoder"; }
+nwr_carplay_video_unit() { echo "$NWR_ROOT/etc/systemd/system/nwr-carplay-cluster.service"; }
+nwr_carplay_video_dipo_dropin() {
+    echo "$NWR_ROOT/etc/systemd/system/oip-pi-dipo.service.d/10-nwr-carplay-cluster-video.conf"
+}
+nwr_carplay_video_nav_dropin() {
+    echo "$NWR_ROOT/etc/systemd/system/navapp.service.d/20-nwr-carplay-cluster-video.conf"
+}
+
+nwr_carplay_video_install() {
+    hook_src=$NWR_PAYLOAD/carplay_cluster_hook.so
+    out_src=$NWR_PAYLOAD/cluster_output.so
+    dec_src=$NWR_PAYLOAD/service/nwr_carplay_cluster_decoder
+    unit_src=$NWR_PAYLOAD/service/nwr-carplay-cluster.service
+    if [ ! -f "$hook_src" ] || [ ! -f "$out_src" ] || [ ! -f "$dec_src" ] || [ ! -f "$unit_src" ]; then
+        nwr_say "the CarPlay cluster video pieces were not all built"
+        nwr_carplay_video_remove
+        return 0
+    fi
+
+    nwr_copy "$hook_src" "$(nwr_carplay_video_hook_lib)"
+    nwr_copy "$out_src" "$(nwr_carplay_video_output_lib)"
+    nwr_copy "$dec_src" "$(nwr_carplay_video_decoder_bin)"
+    chmod 755 "$(nwr_carplay_video_decoder_bin)"
+
+    unit=$(nwr_carplay_video_unit)
+    mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
+    cp "$unit_src" "$unit"
+    ln -sf ../nwr-carplay-cluster.service "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-carplay-cluster.service"
+
+    dipo=$(nwr_carplay_video_dipo_dropin)
+    mkdir -p "$(dirname "$dipo")"
+    cat > "$dipo" <<'DROPEOF'
+# NacWave Reborn - CarPlay cluster video session hook.
+#
+# Loaded into the process that owns the CarPlay session. It advertises the
+# cluster display (stream 111) and decrypts that stream; the stock CarPlay
+# session and the main screen stay as they are. NWR_CARPLAY_CLUSTER_DEBUG=1
+# makes it log what it changes and why to the journal/stderr.
+#
+# NOTHING HERE HAS BEEN TRIED ON A CAR. Remove this file and the library in
+# /opt/nac_wave/lib to return to the stock single-screen session.
+[Service]
+Environment=LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_cluster_hook.so
+Environment=NWR_CARPLAY_CLUSTER_DEBUG=1
+DROPEOF
+
+    nav=$(nwr_carplay_video_nav_dropin)
+    mkdir -p "$(dirname "$nav")"
+    preload=/opt/nac_wave/lib/cluster_output.so
+    if have_feature cluster-nav-mirror && [ -f "$NWR_LIB_DIR/cluster_nav_mirror.so" ]; then
+        preload=/opt/nac_wave/lib/cluster_nav_mirror.so:$preload
+    fi
+    cat > "$nav" <<NAVEOF
+# NacWave Reborn - CarPlay cluster video output.
+#
+# Loaded into the navigation process, where the cluster EGL surface is
+# swapped. It receives NV12 frames from nwr-carplay-cluster.service and draws
+# them over the cluster back-buffer while CarPlay is sending stream 111.
+# CLUSTER_OUTPUT_DPY_IS_DEFAULT=1 treats the non-Wayland EGL_DEFAULT_DISPLAY
+# (the i.MX6 framebuffer path) as the cluster; CLUSTER_OUTPUT_W/H is the
+# fallback geometry match. Neither has been confirmed on a car yet.
+[Service]
+Environment=LD_PRELOAD=$preload
+Environment=CLUSTER_OUTPUT_DPY_IS_DEFAULT=1
+Environment=CLUSTER_OUTPUT_W=800
+Environment=CLUSTER_OUTPUT_H=480
+NAVEOF
+
+    nwr_say "CarPlay cluster video hook: $(nwr_carplay_video_hook_lib)"
+    nwr_say "CarPlay cluster video decoder: $(nwr_carplay_video_decoder_bin)"
+    nwr_say "CarPlay cluster video output: $(nwr_carplay_video_output_lib)"
+    nwr_say "loaded through $dipo and $nav"
+    systemctl daemon-reload 2>/dev/null || true
+    if systemctl restart nwr-carplay-cluster.service 2>/dev/null; then
+        nwr_say "CarPlay cluster decoder started"
+    else
+        nwr_say "the decoder will come up at the next boot, or start it by hand:"
+        nwr_say "  /opt/nac_wave/bin/nwr_carplay_cluster_decoder &"
+    fi
+    nwr_say "the session hook and overlay take effect when CarPlay and the navigation app next start"
+}
+
+nwr_carplay_video_remove() {
+    had=0
+    for f in "$(nwr_carplay_video_hook_lib)" "$(nwr_carplay_video_output_lib)" \
+             "$(nwr_carplay_video_decoder_bin)" "$(nwr_carplay_video_unit)" \
+             "$(nwr_carplay_video_dipo_dropin)" "$(nwr_carplay_video_nav_dropin)"; do
+        [ -f "$f" ] && had=1
+    done
+    systemctl stop nwr-carplay-cluster.service 2>/dev/null || true
+    systemctl disable nwr-carplay-cluster.service 2>/dev/null || true
+    rm -f "$(nwr_carplay_video_hook_lib)" "$(nwr_carplay_video_output_lib)" \
+          "$(nwr_carplay_video_decoder_bin)" "$(nwr_carplay_video_unit)" \
+          "$(nwr_carplay_video_dipo_dropin)" "$(nwr_carplay_video_nav_dropin)"
+    rm -f "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-carplay-cluster.service"
+    systemctl daemon-reload 2>/dev/null || true
+    if [ "$had" = 1 ]; then
+        nwr_say "CarPlay cluster video removed"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Status
 # ---------------------------------------------------------------------------
 
@@ -529,6 +655,31 @@ nwr_status() {
     else
         echo "iAP2 session tap: not installed"
     fi
+    if [ -f "$(nwr_carplay_video_hook_lib)" ]; then
+        echo "carplay cluster video hook: installed"
+        if [ -f "$(nwr_carplay_video_dipo_dropin)" ]; then
+            echo "carplay cluster video hook: loaded by the CarPlay service"
+        else
+            echo "carplay cluster video hook: not loaded"
+        fi
+    else
+        echo "carplay cluster video hook: not installed"
+    fi
+    if [ -f "$(nwr_carplay_video_output_lib)" ]; then
+        echo "carplay cluster video output: installed"
+        if [ -f "$(nwr_carplay_video_nav_dropin)" ]; then
+            echo "carplay cluster video output: loaded by the navigation app"
+        else
+            echo "carplay cluster video output: not loaded"
+        fi
+    else
+        echo "carplay cluster video output: not installed"
+    fi
+    if [ -f "$(nwr_carplay_video_decoder_bin)" ]; then
+        echo "carplay cluster video decoder: installed"
+    else
+        echo "carplay cluster video decoder: not installed"
+    fi
     echo "files: $NWR_BASE"
     echo "backups: $NWR_BACKUP_DIR"
 }
@@ -549,6 +700,7 @@ if [ "$NWR_MODE" = uninstall ]; then
     nwr_startstop_remove
     nwr_warmup_remove
     nwr_cluster_nav_remove
+    nwr_carplay_video_remove
     rm -f "$NWR_SESSION_DIR/statusbar" "$NWR_SESSION_DIR/startstop" \
           "$NWR_SESSION_DIR/warmup"
     rm -f "$NWR_CONFIG_DIR/features" "$NWR_CONFIG_DIR/statusbar" \
@@ -666,6 +818,16 @@ if have_feature cluster-nav-mirror; then
 else
     nwr_say "feature: the cluster navigation observer was not chosen"
     nwr_cluster_nav_remove
+fi
+
+# --- the CarPlay cluster video feature -------------------------------------
+
+if have_feature carplay-cluster-video; then
+    nwr_say "feature: CarPlay cluster video"
+    nwr_carplay_video_install
+else
+    nwr_say "feature: CarPlay cluster video was not chosen"
+    nwr_carplay_video_remove
 fi
 
 # --- the CarPlay music feature ---------------------------------------------
