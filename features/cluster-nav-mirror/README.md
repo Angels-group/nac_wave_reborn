@@ -122,11 +122,10 @@ needs the target's own glib, not the host's) is in `../BUILDING.md`.
   judged at all — and either can be switched off again by deleting one line
   from its drop-in. See `docs/DESIGN_NOTES.md` for what is known and what is
   assumed.
-- No transport to an actual second screen. `g_sink` in `Flush()` is a hook
-  point for a future component (video encoding plus a USB/network link to
-  a cluster display), not an implementation.
-- The video side of the CarPlay work (a second stream plus a hardware
-  decoder) is a separate, larger piece: `features/carplay-cluster-video`.
+- The rendered-map half of the project - the iPhone's own second CarPlay
+  stream, the hardware decoder and the cluster overlay - is the separate
+  [`carplay-cluster-video`](../carplay-cluster-video/) feature. Nothing in
+  this observer draws on the cluster itself.
 - Lane guidance's direction semantics are cross-checked against open
   PSA/NAC CAN work except for the two U-turn rows, which that work also
   records as its least-certain part (see `docs/DESIGN_NOTES.md`); lane

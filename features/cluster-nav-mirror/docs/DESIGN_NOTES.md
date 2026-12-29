@@ -415,11 +415,11 @@ particular is untested on hardware.
   navigating, its next update restores every field by itself — which is why
   hiding is enough.
 - **Exit-name localisation for roundabouts** — optional, out of scope.
-- **The transport to a physical cluster screen.** This library only observes
-  the navigation app and caches the data; `Flush()` calls an external
-  callback (`g_sink`, now settable with `cluster_nav_mirror_set_sink()`), but
-  encoding a picture and putting it on the cluster is the separate
-  `carplay-cluster-video` work, not touched here.
+- **The rendered-map transport to a physical cluster screen.** This library
+  covers the native maneuver widget only. The iPhone's own rendered map
+  (second CarPlay stream, decoder and cluster overlay) is the separate
+  `carplay-cluster-video` feature; `g_sink` in `Flush()` is still a hook
+  point for another consumer of the decoded maneuvers, not an implementation.
 - **Testing on real hardware.** Nothing here has run on an actual NAC:
   neither the observation path, nor the two systemd drop-ins that load the
   libraries, nor the tap's view of the USB link, nor the apply path.
