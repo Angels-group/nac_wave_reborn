@@ -34,6 +34,25 @@
 
 /* NV12: VPU decodes to this when chromaInterleave is set. */
 
+/* Bound every vpu_WaitForInt() loop and let the service restart a decoder
+ * that never finishes.  A hung VPU call in this process would otherwise
+ * freeze the whole cluster-video daemon forever. */
+#define VPU_WAIT_TIMEOUT_MS 2000
+#define VPU_WAIT_STEP_MS 100
+
+static int wait_not_busy(void)
+{
+    int waited = 0;
+    while (vpu_IsBusy()) {
+        if (waited >= VPU_WAIT_TIMEOUT_MS) {
+            return -1;
+        }
+        vpu_WaitForInt(VPU_WAIT_STEP_MS);
+        waited += VPU_WAIT_STEP_MS;
+    }
+    return 0;
+}
+
 struct VpuDecoder {
     int vpu_inited;              /* vpu_Init succeeded */
     DecHandle handle;            /* NULL until vpu_DecOpen succeeds */
@@ -302,8 +321,8 @@ VpuDecStatus vpu_decoder_run(VpuDecoder *dec,
         }
 
         /* Wait for the hardware to finish this frame. */
-        while (vpu_IsBusy()) {
-            vpu_WaitForInt(100);
+        if (wait_not_busy() != 0) {
+            return VPU_DEC_ERR_DECODE;
         }
 
         DecOutputInfo out;
@@ -448,8 +467,8 @@ VpuDecStatus vpu_decoder_push(VpuDecoder *dec,
         if (vpu_DecStartOneFrame(dec->handle, &param) != RETCODE_SUCCESS) {
             return VPU_DEC_ERR_DECODE;
         }
-        while (vpu_IsBusy()) {
-            vpu_WaitForInt(100);
+        if (wait_not_busy() != 0) {
+            return VPU_DEC_ERR_DECODE;
         }
         DecOutputInfo out;
         memset(&out, 0, sizeof(out));

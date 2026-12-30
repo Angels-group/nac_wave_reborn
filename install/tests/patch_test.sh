@@ -112,5 +112,63 @@ if [ "$(cat "$backup")" = "$original" ]; then ok 1 "the copy holds what the file
 nwr_insert "$screen" "$anchor" "$block"
 if [ "$(cat "$backup")" = "$original" ]; then ok 1 "the copy is never overwritten"; else ok 0 "the copy is never overwritten"; fi
 
+# A file with a damaged block (opening mark without closing, or a stray
+# closing mark) must be left untouched: unpatching it could delete stock lines.
+bad=$tmp/data/Bad.qml
+cat > "$bad" <<'QML'
+Item {
+    id: idScreenUILogicZ5
+    // >>> NWR damaged
+    stock after the opening mark
+}
+QML
+bad_before=$(cat "$bad")
+if ( nwr_unpatch "$bad" ) 2>/dev/null; then
+    ok 0 "unpatching a damaged block fails"
+else
+    ok 1 "unpatching a damaged block fails"
+fi
+if [ "$(cat "$bad")" = "$bad_before" ]; then
+    ok 1 "a damaged block is left untouched"
+else
+    ok 0 "a damaged block is left untouched"
+fi
+if ( nwr_insert "$bad" "$anchor" "$block" ) 2>/dev/null; then
+    ok 0 "inserting into a file with a damaged block fails"
+else
+    ok 1 "inserting into a file with a damaged block fails"
+fi
+if [ "$(cat "$bad")" = "$bad_before" ]; then
+    ok 1 "a failed insert over a damaged block leaves it untouched"
+else
+    ok 0 "a failed insert over a damaged block leaves it untouched"
+fi
+
+# The file's permission bits survive an insert and an unpatch, and no
+# temporary files are left beside it or in the backup directory.
+chmod 640 "$screen"
+nwr_insert "$screen" "$anchor" "$block" >/dev/null
+if [ "$(ls -ld "$screen" | awk '{print substr($1,2,9)}')" = "rw-r-----" ]; then
+    ok 1 "insert keeps the file mode"
+else
+    ok 0 "insert keeps the file mode"
+fi
+nwr_unpatch "$screen" >/dev/null
+if [ "$(ls -ld "$screen" | awk '{print substr($1,2,9)}')" = "rw-r-----" ]; then
+    ok 1 "unpatch keeps the file mode"
+else
+    ok 0 "unpatch keeps the file mode"
+fi
+if ls "$tmp/data"/*.nwr-* "$tmp/data"/*.part >/dev/null 2>&1; then
+    ok 0 "no temporary files remain beside the screen"
+else
+    ok 1 "no temporary files remain beside the screen"
+fi
+if ls "$NWR_BACKUP_DIR"/*.part >/dev/null 2>&1; then
+    ok 0 "no partial backup remains"
+else
+    ok 1 "no partial backup remains"
+fi
+
 echo "$checks checks, $failed failed"
 [ "$failed" = 0 ] || exit 1

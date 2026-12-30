@@ -4,6 +4,7 @@
 #include "iap2_link.h"
 
 #include <cstring>
+#include <time.h>
 
 namespace cluster_nav_mirror {
 
@@ -314,7 +315,19 @@ void Iap2LinkMonitor::OnPacket(PayloadCallback payload, ResetCallback reset, voi
 
 // --- the session state ------------------------------------------------------
 
-void Iap2SessionState::Observe(const uint8_t *message, size_t len) {
+namespace {
+
+uint64_t MonotonicMs() {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000u +
+         static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+}
+
+}  // namespace
+
+void Iap2SessionState::ObserveAt(const uint8_t *message, size_t len,
+                                 uint64_t now_ms) {
   if (message == nullptr || len < 6) return;
   if (message[0] != 0x40 || message[1] != 0x40) return;
   if (ReadBe16(message + 2) != len) return;
@@ -322,6 +335,7 @@ void Iap2SessionState::Observe(const uint8_t *message, size_t len) {
     case kIap2IdentificationAccepted:
       identified_ = true;
       rejected_ = false;
+      identified_at_ms_ = now_ms;
       break;
     case kIap2IdentificationRejected:
       identified_ = false;
@@ -336,6 +350,21 @@ void Iap2SessionState::Observe(const uint8_t *message, size_t len) {
     default:
       break;
   }
+}
+
+void Iap2SessionState::Observe(const uint8_t *message, size_t len) {
+  ObserveAt(message, len, MonotonicMs());
+}
+
+bool Iap2SessionState::ReadyToSubscribeAt(uint64_t now_ms) const {
+  if (!identified_ || !authenticated_) return false;
+  if (subscribe_delay_ms_ == 0) return true;
+  if (now_ms < identified_at_ms_) return false;
+  return now_ms - identified_at_ms_ >= subscribe_delay_ms_;
+}
+
+bool Iap2SessionState::ReadyToSubscribe() const {
+  return ReadyToSubscribeAt(MonotonicMs());
 }
 
 // --- the outgoing direction -------------------------------------------------

@@ -50,39 +50,105 @@ static int set_string(NwrPlistNode *dict, const char *key, const char *value)
     return 0;
 }
 
+static int set_bool(NwrPlistNode *dict, const char *key, int value)
+{
+    NwrPlistNode *n = nwr_plist_new_bool(value);
+    if (!n) {
+        return -1;
+    }
+    if (nwr_plist_dict_set(dict, key, n) != 0) {
+        nwr_plist_free(n);
+        return -1;
+    }
+    return 0;
+}
+
+/* Modern iOS builds read the physical-screen description from displayPanels
+ * and CarKit requires a present, non-empty initialVideoStreams array naming
+ * the display's own uuid.  The stock Wave 2 /info has the old schema only, so
+ * the proxy adds these fields to both the main display and the cluster. */
+static int set_initial_video_streams(NwrPlistNode *display, const char *uuid)
+{
+    NwrPlistNode *streams;
+    NwrPlistNode *entry;
+
+    if (!display || display->type != NWR_PLIST_DICT || !uuid || !*uuid) {
+        return -1;
+    }
+    streams = nwr_plist_new_array();
+    entry = nwr_plist_new_dict();
+    if (!streams || !entry ||
+        set_int(entry, "originXPixels", 0) != 0 ||
+        set_int(entry, "originYPixels", 0) != 0 ||
+        set_string(entry, "uuid", uuid) != 0 ||
+        set_int(entry, "zIndex", 0) != 0 ||
+        nwr_plist_array_append(streams, entry) != 0) {
+        nwr_plist_free(entry);
+        nwr_plist_free(streams);
+        return -1;
+    }
+    if (nwr_plist_dict_set(display, "initialVideoStreams", streams) != 0) {
+        nwr_plist_free(streams);
+        return -1;
+    }
+    return 0;
+}
+
 NwrPlistNode *nwr_carplay_cluster_display_node(const NwrCarplayClusterDisplay *disp)
 {
     NwrPlistNode *d;
     NwrPlistNode *areas;
     NwrPlistNode *area;
     NwrPlistNode *props;
+    NwrPlistNode *limited;
+    const char *uuid;
 
     if (!disp) {
         return NULL;
     }
+    uuid = disp->uuid ? disp->uuid : NWR_CARPLAY_CLUSTER_UUID;
     d = nwr_plist_new_dict();
     if (!d) {
         return NULL;
     }
-    if (set_int(d, "type", 111) != 0 ||
+    if (set_string(d, "name", "Instrument Cluster") != 0 ||
+        set_int(d, "type", 111) != 0 ||
         set_int(d, "widthPixels", disp->width) != 0 ||
         set_int(d, "heightPixels", disp->height) != 0 ||
         set_int(d, "widthPhysical", disp->width_mm) != 0 ||
         set_int(d, "heightPhysical", disp->height_mm) != 0 ||
         set_int(d, "maxFPS", disp->max_fps) != 0 ||
         set_int(d, "features", 0) != 0 ||
-        set_string(d, "uuid", disp->uuid ? disp->uuid : NWR_CARPLAY_CLUSTER_UUID) != 0 ||
+        set_string(d, "uuid", uuid) != 0 ||
+        set_string(d, "uid", uuid) != 0 ||
         set_string(d, "initialURL", disp->initial_url ? disp->initial_url : NWR_CARPLAY_CLUSTER_URL) != 0 ||
-        set_int(d, "initialViewArea", 0) != 0) {
+        set_int(d, "initialViewArea", 0) != 0 ||
+        set_int(d, "cornerMasks", 0) != 0 ||
+        set_bool(d, "nightMode", 1) != 0 ||
+        set_bool(d, "limitedUI", 0) != 0) {
         goto fail;
     }
 
     props = nwr_plist_new_array();
-    if (!props || nwr_plist_array_append(props, nwr_plist_new_string("Instrument Cluster")) != 0 ||
+    if (!props) {
+        goto fail;
+    }
+    if (nwr_plist_array_append(props, nwr_plist_new_string("Instrument Cluster")) != 0 ||
+        nwr_plist_array_append(props, nwr_plist_new_string("showsInstruments")) != 0 ||
         nwr_plist_dict_set(d, "properties", props) != 0) {
-        if (props) {
-            nwr_plist_free(props);
+        nwr_plist_free(props);
+        goto fail;
+    }
+
+    limited = nwr_plist_new_array();
+    if (!limited || nwr_plist_dict_set(d, "limitedUIElements", limited) != 0) {
+        if (limited) {
+            nwr_plist_free(limited);
         }
+        goto fail;
+    }
+
+    if (set_initial_video_streams(d, uuid) != 0) {
         goto fail;
     }
 
@@ -200,26 +266,38 @@ static int ensure_feature(NwrPlistNode *dict, const char *key, const char *featu
     return 1;
 }
 
-static int merge_features(NwrPlistNode *root)
+static int merge_features(NwrPlistNode *root, const char *key)
 {
     int changed = 0;
     int rc;
 
-    rc = ensure_feature(root, "enabledFeatures", "altScreen", 1);
+    rc = ensure_feature(root, key, "altScreen", 1);
     if (rc < 0) return -1;
     changed |= rc;
-    rc = ensure_feature(root, "enabledFeatures", "viewAreas", 1);
-    if (rc < 0) return -1;
-    changed |= rc;
-    /* Some AirPlay builds carry the controller features under the older
-     * "extendedFeatures" name; keep it in step when it is present. */
-    rc = ensure_feature(root, "extendedFeatures", "altScreen", 0);
-    if (rc < 0) return -1;
-    changed |= rc;
-    rc = ensure_feature(root, "extendedFeatures", "viewAreas", 0);
+    rc = ensure_feature(root, key, "viewAreas", 1);
     if (rc < 0) return -1;
     changed |= rc;
     return changed;
+}
+
+/* Makes a display dictionary usable as a modern displayPanels entry: uid is
+ * the same string as uuid and initialVideoStreams names that uuid.  Refuses a
+ * display without a real uuid, so the main screen's stock 110 mapping is never
+ * replaced with a fabricated identity. */
+static int modernize_display_panel(NwrPlistNode *display)
+{
+    const char *uuid;
+    if (!display || display->type != NWR_PLIST_DICT) {
+        return -1;
+    }
+    uuid = nwr_plist_as_string(nwr_plist_dict_get(display, "uuid"), NULL);
+    if (!uuid || !*uuid) {
+        return -1;
+    }
+    if (set_string(display, "uid", uuid) != 0) {
+        return -1;
+    }
+    return set_initial_video_streams(display, uuid);
 }
 
 int nwr_carplay_patch_info(const uint8_t *in, size_t in_len,
@@ -248,15 +326,37 @@ int nwr_carplay_patch_info(const uint8_t *in, size_t in_len,
         nwr_plist_free(root);
         return -1;
     }
-    int exists = 0;
+    size_t main_count = 0;
+    size_t cluster_count = 0;
+    NwrPlistNode *main_display = NULL;
     for (size_t i = 0; i < displays->u.array.count; i++) {
         if (nwr_carplay_display_is_cluster(displays->u.array.items[i],
                                            disp ? disp->uuid : NULL)) {
-            exists = 1;
-            break;
+            cluster_count++;
+        } else {
+            main_count++;
+            if (!main_display) {
+                main_display = displays->u.array.items[i];
+            }
         }
     }
-    if (!exists) {
+    if (main_count != 1 || cluster_count > 1) {
+        /* The phone expects one main display plus our cluster; leave a
+         * response we do not understand untouched instead of guessing. */
+        nwr_plist_free(root);
+        return -1;
+    }
+    if (!nwr_carplay_display_is_cluster(main_display, NULL)) {
+        const char *mu = nwr_plist_as_string(
+            nwr_plist_dict_get(main_display, "uuid"), NULL);
+        const char *cu = disp ? (disp->uuid ? disp->uuid : NWR_CARPLAY_CLUSTER_UUID)
+                              : NWR_CARPLAY_CLUSTER_UUID;
+        if (!mu || !*mu || strcmp(mu, cu) == 0) {
+            nwr_plist_free(root);
+            return -1;
+        }
+    }
+    if (cluster_count == 0) {
         NwrPlistNode *d = nwr_carplay_cluster_display_node(disp);
         if (!d || nwr_plist_array_append(displays, d) != 0) {
             if (d) {
@@ -267,7 +367,22 @@ int nwr_carplay_patch_info(const uint8_t *in, size_t in_len,
         }
         local_changed = 1;
     }
-    int frc = merge_features(root);
+    for (size_t i = 0; i < displays->u.array.count; i++) {
+        if (modernize_display_panel(displays->u.array.items[i]) != 0) {
+            nwr_plist_free(root);
+            return -1;
+        }
+    }
+    NwrPlistNode *panels = nwr_plist_clone(displays);
+    if (!panels || nwr_plist_dict_set(root, "displayPanels", panels) != 0) {
+        if (panels) {
+            nwr_plist_free(panels);
+        }
+        nwr_plist_free(root);
+        return -1;
+    }
+    local_changed = 1;  /* the modern displayPanels tree is written */
+    int frc = merge_features(root, "extendedFeatures");
     if (frc < 0) {
         nwr_plist_free(root);
         return -1;
@@ -421,9 +536,33 @@ int nwr_carplay_patch_setup_response(const uint8_t *in, size_t in_len,
         }
         int exists = 0;
         for (size_t i = 0; i < streams->u.array.count; i++) {
+            NwrPlistNode *entry = streams->u.array.items[i];
             int64_t type = 0;
-            if (get_stream_type(streams->u.array.items[i], &type) == 0 && type == 111) {
+            if (get_stream_type(entry, &type) == 0 && type == 111) {
+                int64_t old_port = 0;
+                int64_t old_cid = 0;
                 exists = 1;
+                if (nwr_plist_as_int(nwr_plist_dict_get(entry, "dataPort"),
+                                     &old_port) != 0 ||
+                    old_port != data_port) {
+                    if (set_int(entry, "dataPort", data_port) != 0) {
+                        nwr_plist_free(root);
+                        return -1;
+                    }
+                    local_changed = 1;
+                }
+                if (stream_connection_id != 0 &&
+                    (nwr_plist_as_int(
+                         nwr_plist_dict_get(entry, "streamConnectionID"),
+                         &old_cid) != 0 ||
+                     old_cid != (int64_t)stream_connection_id)) {
+                    if (set_int(entry, "streamConnectionID",
+                                (int64_t)stream_connection_id) != 0) {
+                        nwr_plist_free(root);
+                        return -1;
+                    }
+                    local_changed = 1;
+                }
                 break;
             }
         }
@@ -442,7 +581,7 @@ int nwr_carplay_patch_setup_response(const uint8_t *in, size_t in_len,
             local_changed = 1;
         }
     }
-    int frc = merge_features(root);
+    int frc = merge_features(root, "enabledFeatures");
     if (frc < 0) {
         nwr_plist_free(root);
         return -1;

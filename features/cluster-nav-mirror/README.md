@@ -61,6 +61,12 @@ rooted NAC.
   (`CLUSTER_NAV_MIRROR_APPLY_LANES=1`), applied to the cluster's lane strip
   through `setLaneGuidance`; see `docs/DESIGN_NOTES.md` for the one
   least-certain step (the U-turn rows) in its direction mapping.
+- **Additional rules:** a maneuver is not shown until its distance has
+  arrived, `sourceSupportsRouteGuidance=0` shows nothing, a finished turn is
+  taken off the cluster with navigation status 1, and a USB link reset clears
+  the declaration/subscription state for the next session. The remaining
+  gap (message acknowledgements for unknown ids) is recorded in the design
+  notes.
 - Nothing here has run on an actual NAC yet. Everything above is written
   from the intended behaviour, not confirmed by observed runtime
   behaviour.

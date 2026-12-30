@@ -137,6 +137,13 @@ void OnControlPayload(void * /*opaque*/, const uint8_t *data, size_t len) {
 // true, so the widget must stop showing it.
 void OnLinkReset(void * /*opaque*/) {
   g_assembler.Reset();
+  // A new link is a new identification/authentication exchange: without
+  // resetting these, the out-stream would believe the old session's
+  // declaration and subscription were already settled and leave the next
+  // identification untouched.
+  g_session.Reset();
+  g_out.Reset();
+  g_saw_guidance = false;
   static const uint8_t kStopped[] = {0x40, 0x40, 0x00, 0x06, 0x52, 0x03};
   Publish(kStopped, sizeof(kStopped));
 }
@@ -144,6 +151,16 @@ void OnLinkReset(void * /*opaque*/) {
 void Start() {
   g_upstream = EnvIsSet("CLUSTER_NAV_MIRROR_UPSTREAM");
   g_debug = EnvIsSet("CLUSTER_NAV_MIRROR_TAP_DEBUG");
+  const char *delay_env = getenv("CLUSTER_NAV_MIRROR_SUBSCRIPTION_DELAY_MS");
+  if (delay_env != nullptr && *delay_env != '\0') {
+    char *end = nullptr;
+    unsigned long ms = strtoul(delay_env, &end, 10);
+    if (end != delay_env && *end == '\0' && ms <= 60000ul) {
+      g_session.SetSubscribeDelayMs(ms);
+    } else if (g_debug) {
+      Log("ignoring CLUSTER_NAV_MIRROR_SUBSCRIPTION_DELAY_MS=%s", delay_env);
+    }
+  }
 
   if (g_upstream) {
     g_subscription_len = cluster_nav_mirror::BuildStartRouteGuidanceUpdates(
@@ -155,8 +172,13 @@ void Start() {
   if (g_peer < 0 && g_debug) {
     Log("no hand-off socket (%s); the guidance will not be forwarded", strerror(errno));
   }
-  Log("watching the accessory session (pid %d)%s", static_cast<int>(getpid()),
-      g_upstream ? "; outgoing rewriting ENABLED" : "");
+  if (g_upstream) {
+    Log("watching the accessory session (pid %d); outgoing rewriting ENABLED; subscription delay %llu ms",
+        static_cast<int>(getpid()),
+        static_cast<unsigned long long>(g_session.subscribe_delay_ms()));
+  } else {
+    Log("watching the accessory session (pid %d)", static_cast<int>(getpid()));
+  }
 }
 
 // The one place the two directions are told apart.

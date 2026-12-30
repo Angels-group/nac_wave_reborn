@@ -706,18 +706,25 @@ bool BuildWidgetUpdate(const RouteGuidanceModel& model, Iap2WidgetUpdate* out) {
 
   const Iap2RouteState& r = model.route();
   if (!r.route_present && !r.arrived) return false;
+  // An app that reports sourceSupportsRouteGuidance=0 (for example Waze)
+  // has nothing to show, even if a stale maneuver from an earlier app is
+  // still stored in the model.
+  if (r.has_source_supports && !r.source_supports_route_guidance) return false;
 
   out->guidance_active = true;
   out->arrived = r.arrived;
 
   // Decide what to draw. On arrival the destination flag wins even if the
   // phone still lists a maneuver. Otherwise the phone must actually name a
-  // current maneuver: if it names one we do not know yet, or names none,
-  // there is nothing to show — never guess a later, prefetched maneuver.
+  // current maneuver, and must already have sent its distance (0x5201
+  // parameter 10): a maneuver announced before its distance is not shown
+  // (showing it here would leave the previous distance on the widget, since
+  // the distance setter would not be called).
   const Iap2Maneuver* m = nullptr;
   if (r.arrived) {
     out->pictogram = kPictDestination;
   } else {
+    if (!r.has_distance_to_maneuver) return false;
     uint16_t idx = 0;
     if (!model.CurrentManeuverIndex(&idx)) return false;
     m = model.FindManeuver(idx);

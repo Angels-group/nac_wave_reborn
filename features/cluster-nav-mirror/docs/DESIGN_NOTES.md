@@ -531,3 +531,50 @@ with open('libNavigationAppLogicLib.so.1.0.0', 'rb') as f:
 (Needs `pyelftools`: `pip install pyelftools`.) If the symbol isn't there,
 adding a trampoline for it on that firmware won't do anything — the linker
 will simply never find it.
+
+
+## Additional widget and session rules
+
+These rules came out of reviewing the widget path and the iAP2 session on a
+real phone:
+
+- **Wait for the distance.** A maneuver announced before the phone sends
+  `0x5201` parameter 10 is not drawn.  Arrival still shows the destination
+  flag without a distance.
+- **`sourceSupportsRouteGuidance == 0` means nothing to show.** Apps that
+  report no route guidance (for example Waze) produce no widget update even if
+  an earlier app's maneuver is still in the model.
+- **Leaving the widget.** When guidance ends or the phone disconnects,
+  `ClearWidget()` puts navigation status 1 as well as hiding the detailed and
+  lane rows, so the last arrow and street do not stay on screen until the
+  stock application sends another update.
+- **Link reset.** A USB link reset or reconnect resets the session state and
+  the outgoing rewriter.  Without this, a replug in the same `ipod-player`
+  process left the declaration/subscription settled and the new identification
+  was no longer rewritten.
+- **Subscription delay.** The rewriter can hold the subscription for a
+  configurable time after `0x1D02` (`CLUSTER_NAV_MIRROR_SUBSCRIPTION_DELAY_MS`,
+  0..60000).  The default stays 0 because the rewriter can only append to an
+  outgoing data packet.
+
+Still open on a car:
+
+- **Acknowledgement of unknown messages.** The stock `libiap.so` does not
+  acknowledge route-guidance message ids and the phone can stop sending when
+  they are unacknowledged.  Our tap is a USB transfer proxy and only appends
+  the declaration and subscription to outgoing packets; it does not inject a
+  message-level acknowledgement for `0x5201`/`0x5202`/`0x5204` yet.  If the
+  first car test shows guidance arriving and then stopping, this is the first
+  thing to add.
+- **Keeping the stock widget's last values.** The trampolines still forward
+  every stock call, and `ClearWidget()` hides what we drove; a stock route
+  recovers on its next update.  Remembering all 34 setter arguments (including
+  Qt reference lifetimes) and replaying them when handing the widget back is a
+  larger change that needs the car to judge.
+- **Detailed instruction line and localized roundabout exits.** The widget
+  update carries the roundabout exit number, junction geometry and exit info,
+  but the apply path only drives the main pictogram, distance, street,
+  destination distance, ETA and status.
+- **Rejected-component memory.** The tap currently retries the declaration on
+  the next session.  Repeated rejection should be remembered before shipping
+  it on a car.

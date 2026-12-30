@@ -215,7 +215,9 @@ static void TestManeuverAndSnapshot() {
 static void TestFallbackCurrentManeuver() {
   RouteGuidanceModel m;
   // No current-maneuver list: fall back to the lowest known index.
-  CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate, {U8Param(rg::kState, kIap2RouteSet)})) ==
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
+                         {U8Param(rg::kState, kIap2RouteSet),
+                          U32Param(rg::kDistanceToNextManeuver, 100)})) ==
         Iap2Status::kOk);
   CHECK(Feed(&m, Message(kIap2RouteGuidanceManeuverUpdate,
                          {U16Param(rgm::kIndex, 9), U8Param(rgm::kManeuverType, 2)})) ==
@@ -308,6 +310,7 @@ static void TestLaneGuidance() {
   RouteGuidanceModel m;
   CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
                          {U8Param(rg::kState, kIap2RouteSet),
+                          U32Param(rg::kDistanceToNextManeuver, 120),
                           U16Param(rg::kLaneGuidanceIndex, 3),
                           U16Param(rg::kCurrentManeuverList, 1),
                           U8Param(rg::kLaneGuidanceShowing, 1)})) == Iap2Status::kOk);
@@ -373,6 +376,7 @@ static void TestResetAndNoRoute() {
   RouteGuidanceModel m;
   CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
                          {U8Param(rg::kState, kIap2RouteSet),
+                          U32Param(rg::kDistanceToNextManeuver, 80),
                           StrParam(rg::kCurrentRoadName, "X"),
                           U16Param(rg::kCurrentManeuverList, 1)})) == Iap2Status::kOk);
   CHECK(Feed(&m, Message(kIap2RouteGuidanceManeuverUpdate,
@@ -401,6 +405,7 @@ static void TestCurrentManeuverListIsAuthoritative() {
   // nothing should be shown (never fall through to a prefetched maneuver).
   CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
                          {U8Param(rg::kState, kIap2RouteSet),
+                          U32Param(rg::kDistanceToNextManeuver, 90),
                           U16Param(rg::kCurrentManeuverList, 0)})) == Iap2Status::kOk);
   CHECK(Feed(&m, Message(kIap2RouteGuidanceManeuverUpdate,
                          {U16Param(rgm::kIndex, 1), U8Param(rgm::kManeuverType, 1)})) ==
@@ -429,6 +434,7 @@ static void TestTimezoneOffset() {
   RouteGuidanceModel m;
   CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
                          {U8Param(rg::kState, kIap2RouteSet),
+                          U32Param(rg::kDistanceToNextManeuver, 75),
                           U64Param(rg::kEstimatedTimeOfArrival, 1800000000ull),
                           I16Param(rg::kDestinationTimezoneOffsetMinutes, 120),
                           U16Param(rg::kCurrentManeuverList, 1)})) == Iap2Status::kOk);
@@ -469,6 +475,7 @@ static void TestManeuverDetails() {
   RouteGuidanceModel m;
   CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
                          {U8Param(rg::kState, kIap2RouteSet),
+                          U32Param(rg::kDistanceToNextManeuver, 180),
                           U16Param(rg::kCurrentManeuverList, 2)})) == Iap2Status::kOk);
 
   // Roundabout exit 3 (maneuver type 30) with junction geometry: one repeated
@@ -516,6 +523,7 @@ static void TestManeuverDetails() {
         Iap2Status::kOk);
   CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
                          {U8Param(rg::kState, kIap2RouteSet),
+                          U32Param(rg::kDistanceToNextManeuver, 60),
                           U16Param(rg::kCurrentManeuverList, 3)})) == Iap2Status::kOk);
   Iap2WidgetUpdate u2;
   CHECK(BuildWidgetUpdate(m, &u2));
@@ -535,6 +543,34 @@ static void TestManeuverDetails() {
 
   // The maneuver-state enumeration includes Initial.
   CHECK_EQ((int)kIap2ManeuverInitial, 1);
+}
+
+static void TestMissingDistanceAndUnsupportedSource() {
+  // A maneuver announced before its distance is not shown.
+  RouteGuidanceModel m;
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
+                         {U8Param(rg::kState, kIap2RouteSet),
+                          U16Param(rg::kCurrentManeuverList, 1)})) == Iap2Status::kOk);
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceManeuverUpdate,
+                         {U16Param(rgm::kIndex, 1), U8Param(rgm::kManeuverType, 1)})) ==
+        Iap2Status::kOk);
+  Iap2WidgetUpdate u;
+  CHECK(!BuildWidgetUpdate(m, &u));
+  CHECK(!u.valid);
+
+  // Once the distance arrives the same maneuver is shown.
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
+                         {U32Param(rg::kDistanceToNextManeuver, 250)})) == Iap2Status::kOk);
+  CHECK(BuildWidgetUpdate(m, &u));
+  CHECK(u.has_instruction_distance);
+  CHECK_EQ(u.instruction_distance_m, 250u);
+
+  // An app that reports it gives no route guidance shows nothing, even with
+  // a maneuver already stored from a previous app.
+  CHECK(Feed(&m, Message(kIap2RouteGuidanceUpdate,
+                         {U8Param(rg::kSourceSupportsRouteGuidance, 0)})) == Iap2Status::kOk);
+  CHECK(!BuildWidgetUpdate(m, &u));
+  CHECK(!u.valid);
 }
 
 // --- control-message reassembly ----------------------------------------
@@ -663,6 +699,7 @@ int main() {
   TestResetAndNoRoute();
   TestCurrentManeuverListIsAuthoritative();
   TestTimezoneOffset();
+  TestMissingDistanceAndUnsupportedSource();
   TestStartRouteGuidanceBuilder();
   TestManeuverDetails();
   TestAssembler();

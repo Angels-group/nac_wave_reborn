@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #define NWR_STATE_LINE_MAX 128
 
@@ -34,41 +35,76 @@ bool nwr_state_parse(const char *text, size_t length, const char *key,
         return false;
     }
 
-    char wanted[NWR_STATE_LINE_MAX];
-    int wanted_length = snprintf(wanted, sizeof(wanted), "%s=", key);
-    if (wanted_length <= 0 || (size_t)wanted_length >= sizeof(wanted)) {
+    const size_t key_length = strlen(key);
+    if (key_length == 0) {
         return false;
     }
 
-    /* Line by line: a state file is one line, but a hand-edited one may carry
-     * comments or several keys. */
+    /* A file edited on Windows may start with a UTF-8 BOM and use CRLF. */
     size_t position = 0;
+    if (length >= 3 && (unsigned char)text[0] == 0xef &&
+        (unsigned char)text[1] == 0xbb && (unsigned char)text[2] == 0xbf) {
+        position = 3;
+    }
+
+    /* Line by line: a state file is one line, but a hand-edited one may carry
+     * comments or several keys.  Spaces/tabs around the key and '=' are
+     * tolerated; the value must be exactly 0 or 1, optionally followed by
+     * whitespace and a comment.  "statusbar=10" and "statusbar=1x" are not
+     * answers, not even a true one. */
     while (position < length) {
         size_t line_end = position;
         while (line_end < length && text[line_end] != '\n' &&
                text[line_end] != '\r') {
             ++line_end;
         }
-        /* Trailing spaces are ignored, so "<key>=1 # comment" still reads. */
-        size_t value_start = position + (size_t)wanted_length;
-        if (line_end > value_start &&
-            strncmp(text + position, wanted, (size_t)wanted_length) == 0) {
-            char value = text[value_start];
-            if (value == '1') {
-                if (found != NULL) {
-                    *found = true;
-                }
-                return true;
+        const char *line = text + position;
+        const size_t line_length = line_end - position;
+
+        size_t start = 0;
+        while (start < line_length &&
+               (line[start] == ' ' || line[start] == '\t')) {
+            ++start;
+        }
+        if (start < line_length && line[start] != '#') {
+            size_t eq = start;
+            while (eq < line_length && line[eq] != '=') {
+                ++eq;
             }
-            if (value == '0') {
-                if (found != NULL) {
-                    *found = true;
+            if (eq < line_length) {
+                size_t key_end = eq;
+                while (key_end > start &&
+                       (line[key_end - 1] == ' ' || line[key_end - 1] == '\t')) {
+                    --key_end;
                 }
-                return false;
+                if (key_end - start == key_length &&
+                    memcmp(line + start, key, key_length) == 0) {
+                    size_t value = eq + 1;
+                    while (value < line_length &&
+                           (line[value] == ' ' || line[value] == '\t')) {
+                        ++value;
+                    }
+                    if (value < line_length &&
+                        (line[value] == '0' || line[value] == '1')) {
+                        size_t after = value + 1;
+                        while (after < line_length &&
+                               (line[after] == ' ' || line[after] == '\t')) {
+                            ++after;
+                        }
+                        if (after == line_length || line[after] == '#') {
+                            if (found != NULL) {
+                                *found = true;
+                            }
+                            return line[value] == '1';
+                        }
+                    }
+                }
             }
         }
+
         position = line_end;
-        while (position < length && (text[position] == '\n' || text[position] == '\r')) {
+        while (position < length &&
+               (text[position] == '\n' || text[position] == '\r')) {
             ++position;
         }
     }
@@ -166,14 +202,28 @@ int nwr_state_write_file(const char *path, const char *key, bool value) {
     if (length == 0) {
         return -1;
     }
-    FILE *file = fopen(path, "wb");
+    /* Write a sibling temporary, flush it to storage and rename it into
+     * place: a power loss or full filesystem leaves the old state intact. */
+    char temp_path[NWR_STATE_LINE_MAX * 5];
+    int temp_written = snprintf(temp_path, sizeof(temp_path), "%s.nwr-new", path);
+    if (temp_written <= 0 || (size_t)temp_written >= sizeof(temp_path)) {
+        return -1;
+    }
+    FILE *file = fopen(temp_path, "wb");
     if (file == NULL) {
         return -1;
     }
     size_t written = fwrite(line, 1, length, file);
     int flush_result = fflush(file);
+    int sync_result = (flush_result == 0) ? fsync(fileno(file)) : -1;
     int close_result = fclose(file);
-    if (written != length || flush_result != 0 || close_result != 0) {
+    if (written != length || flush_result != 0 || sync_result != 0 ||
+        close_result != 0) {
+        remove(temp_path);
+        return -1;
+    }
+    if (rename(temp_path, path) != 0) {
+        remove(temp_path);
         return -1;
     }
     return 0;

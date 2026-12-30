@@ -171,6 +171,10 @@ firmware_check() {
         *"$NWR_FW_NAME_MATCH"*) say "the version name matches $NWR_FW_VERSION, but $missing marker file(s) do not" ;;
         *) say "this is not $NWR_FW_VERSION" ;;
     esac
+    if [ "$NWR_MODE" != install ]; then
+        say "warning: the firmware is not recognised; $NWR_MODE only reports or removes files and changes no stock screen"
+        return 0
+    fi
     if [ "$NWR_FORCE" = 1 ]; then
         say "--force: installing anyway"
         return 0
@@ -564,7 +568,7 @@ pack() {
     if need_warmup && [ -f "$BUILD_DIR/nwr_warmup_service" ]; then
         cp "$BUILD_DIR/nwr_warmup_service" "$STAGE/service/"
     fi
-    if [ -f "$BUILD_DIR/carplay_music_info.so" ]; then
+    if need_music_info && [ -f "$BUILD_DIR/carplay_music_info.so" ]; then
         cp "$BUILD_DIR/carplay_music_info.so" "$STAGE/lib-carplay_music_info.so"
     fi
     if need_cluster_nav && [ -f "$BUILD_DIR/cluster_nav_mirror.so" ]; then
@@ -592,8 +596,8 @@ if [ "$NWR_DRY" = 1 ]; then
 else
     pack
     say "sending the payload ..."
-    gzip -dc < "$BUILD_DIR/payload.tar.gz" | run "rm -rf /tmp/nwr-install && mkdir -p /tmp/nwr-install && tar -xf - -C /tmp/nwr-install" \
-        || die "cannot upload the payload"
+    gzip -dc < "$BUILD_DIR/payload.tar.gz" | run "rm -rf /tmp/nwr-install.new && mkdir -p /tmp/nwr-install.new && tar -xf - -C /tmp/nwr-install.new && rm -rf /tmp/nwr-install && mv /tmp/nwr-install.new /tmp/nwr-install" \
+        || die "cannot upload the payload (the previous /tmp/nwr-install, if any, is untouched)"
     say "sent to /tmp/nwr-install"
 fi
 
@@ -634,7 +638,11 @@ case "$NWR_MODE" in
         say "After that: Connected Apps -> NacWave Reborn."
         if [ "$NWR_REBOOT" = 1 ] && [ "$NWR_DRY" != 1 ]; then
             say "rebooting ..."
-            run "sync; reboot" || true
+            # The NAC's reboot finds the system bus only through this variable
+            # when the login shell did not read /etc/profile.
+            if ! run "sync; DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket reboot"; then
+                say "!! the unit did not take the reboot. By hand: sync; systemctl --force reboot"
+            fi
         fi
         ;;
 esac

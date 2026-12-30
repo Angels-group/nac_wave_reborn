@@ -200,7 +200,7 @@ cc -std=c11 -Wall -Wextra -O2 \
 /tmp/nwr_carplay_protocol_test
 ```
 
-It runs 357 checks (SHA-512/HMAC/HKDF, AES-128-CTR, RFC 8439
+It runs 371 checks (SHA-512/HMAC/HKDF, AES-128-CTR, RFC 8439
 ChaCha20-Poly1305, stream key derivation, SPS dimensions, AVCC to Annex-B,
 AES and ChaCha screen-frame decryption and tamper rejection, bplist
 round-trip and the `/info` and `/setup` edits). The same sources compile for

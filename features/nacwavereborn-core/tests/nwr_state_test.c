@@ -121,13 +121,38 @@ int main(void) {
               found == false,
           "the Comfort warm-up setting is distinct from the others");
 
+    /* Hand edits: BOM/CRLF, spaces and comments are tolerated, but a value
+     * with trailing garbage is not a state. */
+    static const char bom_crlf[] = "\xef\xbb\xbfstatusbar=1\r\n";
+    found = true;
+    check(nwr_state_parse(bom_crlf, sizeof(bom_crlf) - 1, "statusbar", &found) == true &&
+              found == true,
+          "parse accepts a UTF-8 BOM and CRLF");
+    static const char spaced_comment[] = "  statusbar = 1  # on\n";
+    found = true;
+    check(nwr_state_parse(spaced_comment, sizeof(spaced_comment) - 1, "statusbar", &found) == true &&
+              found == true,
+          "parse accepts spaces around = and a trailing comment");
+    found = true;
+    check(nwr_state_parse("statusbar=10\n", 13, "statusbar", &found) == false &&
+              found == false,
+          "statusbar=10 is not a valid state");
+    found = true;
+    check(nwr_state_parse("statusbar=1x\n", 12, "statusbar", &found) == false &&
+              found == false,
+          "statusbar=1x is not a valid state");
+
     /* A missing file answers nothing; a written one answers. */
     found = true;
     check(nwr_state_read_file(session, "statusbar", &found) == false &&
               found == false,
           "a missing file is not an answer");
+    char session_temp[600];
+    snprintf(session_temp, sizeof(session_temp), "%s.nwr-new", session);
     check(nwr_state_write_file(session, "statusbar", true) == 0,
           "write creates the directory and the file");
+    check(access(session_temp, F_OK) != 0,
+          "write leaves no temporary file behind");
     check(nwr_state_read_file(session, "statusbar", &found) == true &&
               found == true,
           "the written file reads back");

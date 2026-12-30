@@ -65,31 +65,33 @@ nwr_version_of() { # NAME
 # "<key>\t<display name>\t<version>", the core first.
 nwr_versions_write() {
     file=$NWR_CONFIG_DIR/versions
-    printf 'nwr-core\tNWR Core\t%s\n' "$(nwr_version_of nacwavereborn-core)" > "$file"
-    if have_feature carplay-status-bar; then
-        printf 'carplay-status-bar\tCarPlay status bar\t%s\n' \
-            "$(nwr_version_of carplay-status-bar)" >> "$file"
-    fi
-    if have_feature carplay-music-info; then
-        printf 'carplay-music-info\tCarPlay music info\t%s\n' \
-            "$(nwr_version_of carplay-music-info)" >> "$file"
-    fi
-    if have_feature startstop-disable; then
-        printf 'startstop-disable\tAuto disable Start-Stop\t%s\n' \
-            "$(nwr_version_of startstop-disable)" >> "$file"
-    fi
-    if have_feature comfort-warmup; then
-        printf 'comfort-warmup\tComfort warm-up\t%s\n' \
-            "$(nwr_version_of comfort-warmup)" >> "$file"
-    fi
-    if have_feature cluster-nav-mirror; then
-        printf 'cluster-nav-mirror\tCluster nav mirror\t%s\n' \
-            "$(nwr_version_of cluster-nav-mirror)" >> "$file"
-    fi
-    if have_feature carplay-cluster-video; then
-        printf 'carplay-cluster-video\tCarPlay cluster video\t%s\n' \
-            "$(nwr_version_of carplay-cluster-video)" >> "$file"
-    fi
+    {
+        printf 'nwr-core\tNWR Core\t%s\n' "$(nwr_version_of nacwavereborn-core)"
+        if have_feature carplay-status-bar; then
+            printf 'carplay-status-bar\tCarPlay status bar\t%s\n' \
+                "$(nwr_version_of carplay-status-bar)"
+        fi
+        if have_feature carplay-music-info; then
+            printf 'carplay-music-info\tCarPlay music info\t%s\n' \
+                "$(nwr_version_of carplay-music-info)"
+        fi
+        if have_feature startstop-disable; then
+            printf 'startstop-disable\tAuto disable Start-Stop\t%s\n' \
+                "$(nwr_version_of startstop-disable)"
+        fi
+        if have_feature comfort-warmup; then
+            printf 'comfort-warmup\tComfort warm-up\t%s\n' \
+                "$(nwr_version_of comfort-warmup)"
+        fi
+        if have_feature cluster-nav-mirror; then
+            printf 'cluster-nav-mirror\tCluster nav mirror\t%s\n' \
+                "$(nwr_version_of cluster-nav-mirror)"
+        fi
+        if have_feature carplay-cluster-video; then
+            printf 'carplay-cluster-video\tCarPlay cluster video\t%s\n' \
+                "$(nwr_version_of carplay-cluster-video)"
+        fi
+    } | nwr_write_file "$file" 644
     nwr_say "versions: $file"
 }
 
@@ -108,7 +110,7 @@ nwr_icons_install() {
             target=$ambiance/PP_secondary
             [ -d "$target" ] || continue
             for state in nwr nwr_click nwr_disable; do
-                cp "$NWR_PAYLOAD/assets/$state.png" "$target/$state.png"
+                nwr_copy "$NWR_PAYLOAD/assets/$state.png" "$target/$state.png"
             done
             n=$((n + 1))
         done
@@ -155,7 +157,7 @@ nwr_service_install() {
     descriptor=$NWR_ROOT/usr/share/ovip/AppFwk/NacWaveRebornService.xml
     if [ -f "$NWR_PAYLOAD/service/NacWaveRebornService.xml" ]; then
         mkdir -p "$(dirname "$descriptor")"
-        cp "$NWR_PAYLOAD/service/NacWaveRebornService.xml" "$descriptor"
+        nwr_copy "$NWR_PAYLOAD/service/NacWaveRebornService.xml" "$descriptor"
         nwr_say "service descriptor: $descriptor"
     fi
 
@@ -164,7 +166,7 @@ nwr_service_install() {
     # through / is gone at the next boot.
     unit=$(nwr_service_unit)
     mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
-    cat > "$unit" <<'EOF'
+    nwr_write_file "$unit" 644 <<'EOF'
 [Unit]
 Description=NacWave Reborn core service (the state the tool's features are switched with)
 ConditionPathExists=!/run/prohibit_service_start
@@ -230,7 +232,7 @@ nwr_startstop_install() {
 
     unit=$(nwr_startstop_unit)
     mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
-    cp "$unit_source" "$unit"
+    nwr_copy "$unit_source" "$unit"
     ln -sf ../nwr-startstop.service "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-startstop.service"
     nwr_say "Start-Stop watcher unit: $unit"
 
@@ -285,7 +287,7 @@ nwr_warmup_install() {
 
     unit=$(nwr_warmup_unit)
     mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
-    cp "$unit_source" "$unit"
+    nwr_copy "$unit_source" "$unit"
     ln -sf ../nwr-warmup.service "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-warmup.service"
     nwr_say "Comfort warm-up watcher unit: $unit"
 
@@ -348,7 +350,7 @@ nwr_iap2_tap_install() {
     fi
     dropin=$(nwr_iap2_tap_dropin)
     mkdir -p "$(dirname "$dropin")"
-    cat > "$dropin" <<'EOF'
+    nwr_write_file "$dropin" 644 <<'EOF'
 # NacWave Reborn — the iAP2 session tap.
 #
 # The multimedia service starts the process that owns the accessory session,
@@ -402,7 +404,7 @@ nwr_cluster_nav_install() {
     fi
     dropin=$(nwr_cluster_nav_dropin)
     mkdir -p "$(dirname "$dropin")"
-    cat > "$dropin" <<'EOF'
+    nwr_write_file "$dropin" 644 <<'EOF'
 # NacWave Reborn — the cluster navigation observer.
 #
 # Loaded into the navigation application by the dynamic linker, so the library
@@ -494,12 +496,12 @@ nwr_carplay_video_install() {
 
     unit=$(nwr_carplay_video_unit)
     mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
-    cp "$unit_src" "$unit"
+    nwr_copy "$unit_src" "$unit"
     ln -sf ../nwr-carplay-cluster.service "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-carplay-cluster.service"
 
     dipo=$(nwr_carplay_video_dipo_dropin)
     mkdir -p "$(dirname "$dipo")"
-    cat > "$dipo" <<'DROPEOF'
+    nwr_write_file "$dipo" 644 <<'DROPEOF'
 # NacWave Reborn - CarPlay cluster video session hook.
 #
 # Loaded into the process that owns the CarPlay session. It advertises the
@@ -520,7 +522,7 @@ DROPEOF
     if have_feature cluster-nav-mirror && [ -f "$NWR_LIB_DIR/cluster_nav_mirror.so" ]; then
         preload=/opt/nac_wave/lib/cluster_nav_mirror.so:$preload
     fi
-    cat > "$nav" <<NAVEOF
+    nwr_write_file "$nav" 644 <<NAVEOF
 # NacWave Reborn - CarPlay cluster video output.
 #
 # Loaded into the navigation process, where the cluster EGL surface is
@@ -731,9 +733,9 @@ nwr_say "core: the page and its parts"
 nwr_rm_dir "$(nwr_internet_qml_dir)"
 mkdir -p "$(nwr_internet_qml_dir)"
 for qml in "$NWR_PAYLOAD"/qml/Nwr*.qml; do
-    cp "$qml" "$(nwr_internet_qml_dir)/"
+    nwr_copy "$qml" "$(nwr_internet_qml_dir)/$(basename "$qml")"
 done
-cp "$NWR_PAYLOAD/VERSION" "$NWR_BASE/version"
+nwr_copy "$NWR_PAYLOAD/VERSION" "$NWR_BASE/version"
 nwr_say "the page is in $(nwr_internet_qml_dir)"
 
 nwr_say "core: the entry and the page in the Connected Apps screen"
@@ -759,7 +761,7 @@ if have_feature carplay-status-bar; then
     mkdir -p "$(nwr_statusbar_qml_dir)"
     for qml in "$NWR_PAYLOAD"/qml/CarPlay*.qml "$NWR_PAYLOAD"/qml/TemperatureControl.qml \
                "$NWR_PAYLOAD"/qml/DottedSeparator.qml; do
-        [ -f "$qml" ] && cp "$qml" "$(nwr_statusbar_qml_dir)/"
+        [ -f "$qml" ] && nwr_copy "$qml" "$(nwr_statusbar_qml_dir)/$(basename "$qml")"
     done
     nwr_insert "$(nwr_statusbar_file)" '^[[:space:]]*id:[[:space:]]*idScreenUILogicZ5[[:space:]]*$' \
         "$NWR_PAYLOAD/blocks/statusbar.block.qml"
@@ -841,21 +843,21 @@ fi
 
 # --- what is installed, and what is on -------------------------------------
 
-printf '%s\n' $NWR_FEATURES | grep . > "$NWR_CONFIG_DIR/features" || : > "$NWR_CONFIG_DIR/features"
+{ printf '%s\n' $NWR_FEATURES | grep . || :; } | nwr_write_file "$NWR_CONFIG_DIR/features" 644
 if have_feature carplay-status-bar; then
-    echo "statusbar=1" > "$NWR_CONFIG_DIR/statusbar"
+    printf 'statusbar=1\n' | nwr_write_file "$NWR_CONFIG_DIR/statusbar" 644
 else
-    echo "statusbar=0" > "$NWR_CONFIG_DIR/statusbar"
+    printf 'statusbar=0\n' | nwr_write_file "$NWR_CONFIG_DIR/statusbar" 644
 fi
 if have_feature startstop-disable; then
-    echo "startstop=1" > "$NWR_CONFIG_DIR/startstop"
+    printf 'startstop=1\n' | nwr_write_file "$NWR_CONFIG_DIR/startstop" 644
 else
-    echo "startstop=0" > "$NWR_CONFIG_DIR/startstop"
+    printf 'startstop=0\n' | nwr_write_file "$NWR_CONFIG_DIR/startstop" 644
 fi
 if have_feature comfort-warmup; then
-    echo "warmup=1" > "$NWR_CONFIG_DIR/warmup"
+    printf 'warmup=1\n' | nwr_write_file "$NWR_CONFIG_DIR/warmup" 644
 else
-    echo "warmup=0" > "$NWR_CONFIG_DIR/warmup"
+    printf 'warmup=0\n' | nwr_write_file "$NWR_CONFIG_DIR/warmup" 644
 fi
 
 nwr_versions_write

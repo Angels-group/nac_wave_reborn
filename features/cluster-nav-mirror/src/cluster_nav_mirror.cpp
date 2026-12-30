@@ -661,12 +661,15 @@ static void ClearWidget() {
   if (proxy == nullptr) return;
   using Scalar1Fn = void (*)(void *, uint32_t);
   using VoidFn = void (*)(void *);
+  static Scalar1Fn set_navigation_status = nullptr;
   static Scalar1Fn set_detailed_visibility = nullptr;
   static Scalar1Fn set_lane_visibility = nullptr;
   static VoidFn send_fn = nullptr;
   static bool resolved = false;
   if (!resolved) {
     resolved = true;
+    set_navigation_status = reinterpret_cast<Scalar1Fn>(ResolveNext(
+        "_ZN22CNavExportDisplayProxy19setNavigationStatusEN17INavExportDisplay7EStatusE"));
     set_detailed_visibility = reinterpret_cast<Scalar1Fn>(ResolveNext(
         "_ZN22CNavExportDisplayProxy32setDetailedInstructionVisibilityEN17INavExportDisplay11EVisibilityE"));
     set_lane_visibility = reinterpret_cast<Scalar1Fn>(ResolveNext(
@@ -674,6 +677,11 @@ static void ClearWidget() {
     send_fn = reinterpret_cast<VoidFn>(ResolveNext("_ZN22CNavExportDisplayProxy4sendEv"));
   }
   const uint32_t kHide = 1;  // EVisibility: 0 shows, 1 hides
+  // Take a finished turn off the cluster widget with status 1 and hide the
+  // detailed/lane rows; without the status change the last arrow and street
+  // name can stay on screen when the phone disconnects.
+  const uint32_t kStatusInactive = 1;
+  if (set_navigation_status != nullptr) set_navigation_status(proxy, kStatusInactive);
   if (set_detailed_visibility != nullptr) set_detailed_visibility(proxy, kHide);
   if (set_lane_visibility != nullptr) set_lane_visibility(proxy, kHide);
   if (send_fn != nullptr) send_fn(proxy);

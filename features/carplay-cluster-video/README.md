@@ -30,11 +30,12 @@ or a car yet; `docs/DESIGN_NOTES.md` lists the device-only checks.
 - **Protocol core** (`src/carplay/`): stream-111 screen framing, AES-CTR and
   ChaCha20-Poly1305 decryption, per-stream key derivation, SPS/AVCC to
   Annex-B conversion, a bplist reader/writer and the `/info` + `/setup`
-  message edits. 357 host checks pass (`tests/protocol_test.c`).
+  message edits. 371 host checks pass (`tests/protocol_test.c`).
 - **Session hook** (`src/session/`, `nwr_carplay_cluster_hook.so`, loaded
   into `oip-pi-dipo.service`): an `accept()` interposer bridges accepted
   connections through a local pair and parses the RTSP control stream. It
-  adds the cluster display to `/info`, strips stream 111 from `/setup`
+  adds the cluster display to `/info` (including `displayPanels`, `uid` and
+  `initialVideoStreams` for modern iPhones), strips stream 111 from `/setup`
   before stock sees it, answers it with our own listener, captures the
   16-byte session AES key from the stock key-derivation function (located
   at run time through the `AirPlayStreamKey`/`AirPlayStreamIV` strings, no
@@ -93,7 +94,7 @@ See `../../BUILDING.md` for host tests and ARM build commands, and
 | `src/cluster_output/` | the `eglSwapBuffers` interposer, the GLES2 NV12 draw and the decoder-socket frame client thread |
 | `src/common/nwr_cluster_proto.h` | the two Unix-socket wire formats shared by the three processes |
 | `install/nwr-carplay-cluster.service` | the systemd boot unit for the decoder daemon |
-| `tests/protocol_test.c` | host-side unit tests for the protocol core (357 checks) |
+| `tests/protocol_test.c` | host-side unit tests for the protocol core (371 checks) |
 | `docs/DESIGN_NOTES.md` | the design history, protocol facts, implemented pieces and the checks still needed on a car |
 | `VERSION` | the feature's own version, shown in the core page's versions view |
 

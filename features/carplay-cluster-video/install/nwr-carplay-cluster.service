@@ -8,9 +8,10 @@ Before=navapp.service
 [Service]
 Type=simple
 ExecStart=/bin/sh -c 'until test -x /opt/nac_wave/bin/nwr_carplay_cluster_decoder; do usleep 100000; done; exec /opt/nac_wave/bin/nwr_carplay_cluster_decoder'
+Nice=5
 Restart=always
 RestartSec=3
-TimeoutStopSec=5
+TimeoutStopSec=10
 
 [Install]
 WantedBy=basic.target

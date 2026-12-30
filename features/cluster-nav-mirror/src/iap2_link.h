@@ -144,20 +144,30 @@ class Iap2SessionState {
  public:
   void Reset() { *this = Iap2SessionState(); }
 
-  // One complete control message (not link bytes).
+  // One complete control message (not link bytes). ObserveAt takes the
+  // monotonic clock in milliseconds so the subscription delay is testable.
   void Observe(const uint8_t *message, size_t len);
+  void ObserveAt(const uint8_t *message, size_t len, uint64_t now_ms);
 
   bool identified() const { return identified_; }
   bool rejected() const { return rejected_; }
   bool authenticated() const { return authenticated_; }
-  // Identification accepted and authentication passed: the phone accepts a
-  // subscription now.
-  bool ReadyToSubscribe() const { return identified_ && authenticated_; }
+  // Identification accepted, authentication passed, and the optional delay
+  // after 0x1D02 has elapsed: the phone accepts a subscription now.  The
+  // outgoing stream is rewritten only when the application sends the next
+  // control data packet, so the default stays 0 and a longer delay can be
+  // requested with CLUSTER_NAV_MIRROR_SUBSCRIPTION_DELAY_MS.
+  void SetSubscribeDelayMs(uint64_t ms) { subscribe_delay_ms_ = ms; }
+  uint64_t subscribe_delay_ms() const { return subscribe_delay_ms_; }
+  bool ReadyToSubscribe() const;
+  bool ReadyToSubscribeAt(uint64_t now_ms) const;
 
  private:
   bool identified_ = false;
   bool rejected_ = false;
   bool authenticated_ = false;
+  uint64_t identified_at_ms_ = 0;
+  uint64_t subscribe_delay_ms_ = 0;
 };
 
 // --- the outgoing direction -------------------------------------------------

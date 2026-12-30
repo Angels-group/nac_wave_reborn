@@ -206,6 +206,11 @@ check "$( [ "$(cat "$base/config/startstop")" = 'startstop=1' ] && echo 1 || ech
 check "$( [ "$(cat "$base/config/warmup")" = 'warmup=1' ] && echo 1 || echo 0 )" \
     "the Comfort warm-up configured default is 1"
 expect_file "$base/config/versions" "the versions file is written"
+if find "$tmp/opt" "$tmp/root" "$tmp/data" \( -name '*.nwr-new' -o -name '*.nwr-old' -o -name '*.part' \) 2>/dev/null | grep -q .; then
+    check 0 "no temporary or partial files remain after installation"
+else
+    check 1 "no temporary or partial files remain after installation"
+fi
 expect_line "$base/config/versions" "$(printf 'nwr-core\tNWR Core\t9.9.9-test')" \
     "the versions file lists the core"
 expect_line "$base/config/versions" "$(printf 'carplay-status-bar\tCarPlay status bar\t1.2.3')" \

@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define NWR_CARPLAY_CLUSTER_UUID "b7e6c5a0-2222-4000-8000-000000000002"
-#define NWR_CARPLAY_CLUSTER_URL  "maps:/car/instrumentcluster"
+#define NWR_CARPLAY_CLUSTER_URL  "maps:/car/instrumentcluster/map"
 
 typedef struct {
     int width;              /* pixels, 800 on the NAC cluster */

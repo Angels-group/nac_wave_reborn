@@ -303,6 +303,17 @@ static void TestSessionState() {
   // A truncated or misframed message is ignored, not believed.
   s.Observe(accepted.data(), 4);
   CHECK(!s.identified());
+
+  // An optional delay after IdentificationAccepted can hold the subscription
+  // back; the tap leaves it configurable.
+  s.Reset();
+  s.SetSubscribeDelayMs(8000);
+  s.ObserveAt(accepted.data(), accepted.size(), 1000);
+  s.ObserveAt(auth_ok.data(), auth_ok.size(), 2000);
+  CHECK(!s.ReadyToSubscribeAt(8999));
+  CHECK(s.ReadyToSubscribeAt(9000));
+  s.Reset();
+  CHECK_EQ(s.subscribe_delay_ms(), 0u);  // Reset also restores the default delay
 }
 
 static void TestIdentificationRewrite() {

@@ -377,6 +377,12 @@ static void test_stream_chacha(void)
     free(stream);
 }
 
+static const char *node_text(const NwrPlistNode *dict, const char *key)
+{
+    const char *v = dict ? nwr_plist_as_string(nwr_plist_dict_get(dict, key), NULL) : NULL;
+    return v ? v : "";
+}
+
 static void test_plist_and_session(void)
 {
     /* Build a minimal /info response. */
@@ -415,17 +421,47 @@ static void test_plist_and_session(void)
     int64_t type = 0;
     CHECK(pd && nwr_plist_as_int(nwr_plist_dict_get(pd->u.array.items[1], "type"), &type) == 0 && type == 111);
     CHECK(pd && nwr_plist_as_int(nwr_plist_dict_get(pd->u.array.items[1], "widthPixels"), &type) == 0 && type == 800);
+    /* /info advertises the modern feature list under extendedFeatures; the
+     * accepted-feature list in the control SETUP response is checked below. */
     NwrPlistNode *feat = nwr_plist_dict_get(parsed, "enabledFeatures");
-    CHECK(feat && feat->type == NWR_PLIST_ARRAY && feat->u.array.count == 2);
+    CHECK(feat == NULL);
     NwrPlistNode *ef = nwr_plist_dict_get(parsed, "extendedFeatures");
     CHECK(ef && ef->type == NWR_PLIST_ARRAY && ef->u.array.count == 3);
+    CHECK(ef && nwr_plist_as_string(ef->u.array.items[1], NULL) != NULL);
+    NwrPlistNode *panels = nwr_plist_dict_get(parsed, "displayPanels");
+    CHECK(panels && panels->type == NWR_PLIST_ARRAY && panels->u.array.count == 2);
+    NwrPlistNode *mp = panels ? panels->u.array.items[0] : NULL;
+    NwrPlistNode *cp = panels ? panels->u.array.items[1] : NULL;
+    CHECK(mp && strcmp(node_text(mp, "uid"), "main-uuid") == 0);
+    NwrPlistNode *mivs = mp ? nwr_plist_dict_get(mp, "initialVideoStreams") : NULL;
+    CHECK(mivs && mivs->type == NWR_PLIST_ARRAY && mivs->u.array.count == 1);
+    CHECK(mivs && strcmp(node_text(mivs->u.array.items[0], "uuid"), "main-uuid") == 0);
+    CHECK(cp && strcmp(node_text(cp, "uid"), NWR_CARPLAY_CLUSTER_UUID) == 0);
+    NwrPlistNode *cprops = cp ? nwr_plist_dict_get(cp, "properties") : NULL;
+    CHECK(cprops && cprops->type == NWR_PLIST_ARRAY && cprops->u.array.count == 2);
+    int b = -1;
+    CHECK(cp && nwr_plist_as_bool(nwr_plist_dict_get(cp, "nightMode"), &b) == 0 && b == 1);
+    b = 1;
+    CHECK(cp && nwr_plist_as_bool(nwr_plist_dict_get(cp, "limitedUI"), &b) == 0 && b == 0);
+    NwrPlistNode *lim = cp ? nwr_plist_dict_get(cp, "limitedUIElements") : NULL;
+    CHECK(lim && lim->type == NWR_PLIST_ARRAY && lim->u.array.count == 0);
+    NwrPlistNode *node_cluster = pd ? pd->u.array.items[1] : NULL;
+    CHECK(node_cluster && strcmp(node_text(node_cluster, "initialURL"),
+                                 "maps:/car/instrumentcluster/map") == 0);
     nwr_plist_free(parsed);
     free(out);
 
-    /* Patching again is a no-op. */
-    CHECK(nwr_carplay_patch_info(in, in_len, &disp, &out, &out_len, &changed) == 0);
-    CHECK(changed == 1); /* features were absent in the first input; still added */
-    free(out);
+    /* A main display without its real uuid is left alone: never fabricate an
+     * identity that would route the main 110 stream to a wrong receiver. */
+    NwrPlistNode *bad = nwr_plist_new_dict();
+    NwrPlistNode *bd = nwr_plist_new_array();
+    nwr_plist_array_append(bd, nwr_plist_new_dict());
+    nwr_plist_dict_set(bad, "displays", bd);
+    size_t bad_len = 0;
+    uint8_t *bad_bytes = nwr_plist_serialize(bad, &bad_len);
+    nwr_plist_free(bad);
+    CHECK(nwr_carplay_patch_info(bad_bytes, bad_len, &disp, &out, &out_len, &changed) != 0);
+    free(bad_bytes);
     free(in);
 }
 
@@ -506,6 +542,34 @@ static void test_setup(void)
     CHECK(parsed != NULL);
     nwr_plist_free(parsed);
     free(out);
+
+    /* A stock response that already carries stream 111: its dataPort and
+     * connection id are rewritten to ours instead of leaving the stock port. */
+    NwrPlistNode *resp2 = nwr_plist_new_dict();
+    NwrPlistNode *rs2 = nwr_plist_new_array();
+    NwrPlistNode *r111 = nwr_plist_new_dict();
+    nwr_plist_dict_set(r111, "dataPort", nwr_plist_new_int(7002));
+    nwr_plist_dict_set(r111, "type", nwr_plist_new_int(111));
+    nwr_plist_dict_set(r111, "streamConnectionID", nwr_plist_new_int(2002));
+    nwr_plist_array_append(rs2, r111);
+    NwrPlistNode *r110b = nwr_plist_new_dict();
+    nwr_plist_dict_set(r110b, "dataPort", nwr_plist_new_int(7001));
+    nwr_plist_dict_set(r110b, "type", nwr_plist_new_int(110));
+    nwr_plist_array_append(rs2, r110b);
+    nwr_plist_dict_set(resp2, "streams", rs2);
+    size_t resp2_len = 0;
+    uint8_t *resp2_bytes = nwr_plist_serialize(resp2, &resp2_len);
+    nwr_plist_free(resp2);
+    CHECK(nwr_carplay_patch_setup_response(resp2_bytes, resp2_len, 2002, 7200,
+                                           &out, &out_len, &changed) == 0);
+    CHECK(changed == 1);
+    parsed = nwr_plist_parse(out, out_len);
+    ps = parsed ? nwr_plist_dict_get(parsed, "streams") : NULL;
+    CHECK(ps && ps->type == NWR_PLIST_ARRAY && ps->u.array.count == 2);
+    CHECK(ps && nwr_plist_as_int(nwr_plist_dict_get(ps->u.array.items[0], "dataPort"), &port) == 0 && port == 7200);
+    nwr_plist_free(parsed);
+    free(out);
+    free(resp2_bytes);
 
     /* Features-only response: no stream 111 entry is invented. */
     CHECK(nwr_carplay_patch_setup_response(NULL, 0, 0, 0, &out, &out_len, &changed) == 0);

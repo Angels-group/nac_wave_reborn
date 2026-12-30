@@ -110,7 +110,9 @@ nwr_ro() {
         return 0
     fi
     sync
-    mount -o remount,ro "$NWR_ROOT" 2>/dev/null || true
+    if ! mount -o remount,ro "$NWR_ROOT" 2>/dev/null; then
+        nwr_say "!! could not put $NWR_ROOT back to read-only; mount -o remount,ro $NWR_ROOT"
+    fi
     nwr_rw_enabled=0
 }
 
@@ -118,39 +120,85 @@ nwr_ro() {
 # Marked blocks
 # ---------------------------------------------------------------------------
 
-# nwr_patched FILE -> 0 when our block is in it
+# nwr_patched FILE -> 0 when our block's opening mark is in it
 nwr_patched() {
     grep -q -- "$NWR_MARK_OPEN" "$1" 2>/dev/null
 }
 
-# nwr_backup FILE — one copy per file, never overwritten
+# The permission bits as three octal digits, from ls -l (the NAC has no stat).
+nwr_mode_of() {
+    ls -ld "$1" 2>/dev/null | awk '{ s = ""
+        for (k = 0; k < 3; k++) { d = 0
+            for (i = 0; i < 3; i++) { d = d * 2; if (substr($1, 2 + k * 3 + i, 1) != "-") d = d + 1 }
+            s = s d }
+        print s }'
+}
+
+# nwr_block_ok FILE — 0 when every our opening mark has its closing mark,
+# in order.  A malformed block is never repaired by guesswork: unpatching
+# through a missing closing mark used to drop the rest of the stock file.
+nwr_block_ok() {
+    awk '
+        index($0, ">>> NWR") { if (open) exit 3; open = 1; next }
+        index($0, "<<< NWR") { if (!open) exit 3; open = 0; next }
+        END { if (open) exit 3 }
+    ' "$1" 2>/dev/null
+}
+
+# nwr_backup FILE — one copy per file, never overwritten.  The copy is made
+# under a temporary name and compared before it is renamed into place, so a
+# full disk or interrupted write cannot leave a truncated backup that a later
+# run would mistake for a valid one.
 nwr_backup() {
-    mkdir -p "$NWR_BACKUP_DIR"
-    name=$(echo "$1" | sed 's|^/||; s|/|_|g')
-    [ -f "$NWR_BACKUP_DIR/$name" ] || cp "$1" "$NWR_BACKUP_DIR/$name"
+    mkdir -p "$NWR_BACKUP_DIR" || {
+        nwr_say "!! cannot create backup directory $NWR_BACKUP_DIR"
+        return 1
+    }
+    nwr_bk_name=$(echo "$1" | sed 's|^/||; s|/|_|g')
+    nwr_bk="$NWR_BACKUP_DIR/$nwr_bk_name"
+    [ -f "$nwr_bk" ] && return 0
+    nwr_bk_part="$nwr_bk.part"
+    rm -f "$nwr_bk_part"
+    if cp -p "$1" "$nwr_bk_part" 2>/dev/null && cmp -s "$1" "$nwr_bk_part"; then
+        sync
+        if mv -f "$nwr_bk_part" "$nwr_bk"; then
+            sync
+            return 0
+        fi
+    fi
+    rm -f "$nwr_bk_part"
+    nwr_say "!! could not save a backup of $1 in $NWR_BACKUP_DIR"
+    return 1
 }
 
 # nwr_insert FILE ANCHOR_REGEX BLOCK_FILE
 # Inserts the block (which carries its own marks) after the first line matching
 # the anchor. Does nothing when the file is already patched.
 nwr_insert() {
-    file=$1
-    anchor=$2
-    block=$3
-    [ -f "$file" ] || nwr_die "not found: $file"
-    [ -f "$block" ] || nwr_die "block not found: $block"
+    nwr_in_file=$1
+    nwr_in_anchor=$2
+    nwr_in_block=$3
+    [ -f "$nwr_in_file" ] || nwr_die "not found: $nwr_in_file"
+    [ -f "$nwr_in_block" ] || nwr_die "block not found: $nwr_in_block"
+    if grep -q -e "$NWR_MARK_OPEN" -e "$NWR_MARK_CLOSE" "$nwr_in_file" 2>/dev/null; then
+        nwr_block_ok "$nwr_in_file" || nwr_die "malformed NWR block in $nwr_in_file; left untouched"
+    fi
     # One file can carry more than one of our blocks (two different screens
     # share INTERNET_0006), so "already there" is about this block, not about
     # the file: the block's own first line is what is looked for.
-    mark=$(head -n 1 "$block")
-    if [ -n "$mark" ] && grep -qF -- "$mark" "$file" 2>/dev/null; then
-        nwr_say "already there: $(basename "$block") in $file"
+    nwr_in_mark=$(head -n 1 "$nwr_in_block")
+    if [ -n "$nwr_in_mark" ] && grep -qF -- "$nwr_in_mark" "$nwr_in_file" 2>/dev/null; then
+        nwr_say "already there: $(basename "$nwr_in_block") in $nwr_in_file"
         return 0
     fi
-    nwr_backup "$file"
+    nwr_backup "$nwr_in_file" || nwr_die "the backup of $nwr_in_file could not be saved; left untouched"
     nwr_rw
-    tmp=$file.nwr-new
-    awk -v anchor="$anchor" -v block="$block" '
+    nwr_in_mode=$(nwr_mode_of "$nwr_in_file")
+    nwr_in_tmp=$nwr_in_file.nwr-new
+    rm -f "$nwr_in_tmp"
+    cp -p "$nwr_in_file" "$nwr_in_tmp" || { rm -f "$nwr_in_tmp"; nwr_die "could not copy $nwr_in_file"; }
+    chmod u+w "$nwr_in_tmp" 2>/dev/null || true
+    if ! awk -v anchor="$nwr_in_anchor" -v block="$nwr_in_block" '
         { print }
         !done && $0 ~ anchor {
             done = 1
@@ -158,27 +206,56 @@ nwr_insert() {
             close(block)
         }
         END { if (!done) exit 3 }
-    ' "$file" > "$tmp" || { rm -f "$tmp"; nwr_die "the anchor was not found in $file"; }
-    cat "$tmp" > "$file"
-    rm -f "$tmp"
-    nwr_say "patched: $file"
+    ' "$nwr_in_file" > "$nwr_in_tmp"; then
+        rm -f "$nwr_in_tmp"
+        nwr_die "the anchor was not found in $nwr_in_file"
+    fi
+    if ! nwr_block_ok "$nwr_in_tmp"; then
+        rm -f "$nwr_in_tmp"
+        nwr_die "the patched copy of $nwr_in_file has malformed marks; left untouched"
+    fi
+    [ -n "$nwr_in_mode" ] && chmod "$nwr_in_mode" "$nwr_in_tmp" 2>/dev/null
+    sync
+    if ! mv -f "$nwr_in_tmp" "$nwr_in_file"; then
+        rm -f "$nwr_in_tmp"
+        nwr_die "could not replace $nwr_in_file"
+    fi
+    nwr_say "patched: $nwr_in_file"
 }
 
 # nwr_unpatch FILE — removes our block and the marks, nothing else
 nwr_unpatch() {
-    file=$1
-    [ -f "$file" ] || return 0
-    nwr_patched "$file" || return 0
+    nwr_un_file=$1
+    [ -f "$nwr_un_file" ] || return 0
+    nwr_patched "$nwr_un_file" || {
+        # A stray closing mark with no opening one is still a malformed block.
+        if grep -q -- "$NWR_MARK_CLOSE" "$nwr_un_file" 2>/dev/null; then
+            nwr_die "malformed NWR block in $nwr_un_file; left untouched"
+        fi
+        return 0
+    }
+    nwr_block_ok "$nwr_un_file" || nwr_die "malformed NWR block in $nwr_un_file; left untouched"
     nwr_rw
-    tmp=$file.nwr-old
-    awk '
+    nwr_un_mode=$(nwr_mode_of "$nwr_un_file")
+    nwr_un_tmp=$nwr_un_file.nwr-old
+    rm -f "$nwr_un_tmp"
+    cp -p "$nwr_un_file" "$nwr_un_tmp" || { rm -f "$nwr_un_tmp"; nwr_die "could not copy $nwr_un_file"; }
+    chmod u+w "$nwr_un_tmp" 2>/dev/null || true
+    if ! awk '
         index($0, ">>> NWR") { skip = 1; next }
         index($0, "<<< NWR") { skip = 0; next }
         skip == 0 { print }
-    ' "$file" > "$tmp"
-    cat "$tmp" > "$file"
-    rm -f "$tmp"
-    nwr_say "unpatched: $file"
+    ' "$nwr_un_file" > "$nwr_un_tmp"; then
+        rm -f "$nwr_un_tmp"
+        nwr_die "could not build the unpatched copy of $nwr_un_file"
+    fi
+    [ -n "$nwr_un_mode" ] && chmod "$nwr_un_mode" "$nwr_un_tmp" 2>/dev/null
+    sync
+    if ! mv -f "$nwr_un_tmp" "$nwr_un_file"; then
+        rm -f "$nwr_un_tmp"
+        nwr_die "could not replace $nwr_un_file"
+    fi
+    nwr_say "unpatched: $nwr_un_file"
 }
 
 # ---------------------------------------------------------------------------
@@ -193,9 +270,38 @@ nwr_mkdirs() {
 nwr_copy() {
     [ -f "$1" ] || nwr_die "not found: $1"
     mkdir -p "$(dirname "$2")"
-    tmp="$2.nwr-new"
-    cp "$1" "$tmp" || { rm -f "$tmp"; nwr_die "could not copy $1"; }
-    mv -f "$tmp" "$2"
+    cmp -s "$1" "$2" 2>/dev/null && return 0
+    nwr_cp_tmp="$2.nwr-new"
+    rm -f "$nwr_cp_tmp"
+    cp "$1" "$nwr_cp_tmp" || { rm -f "$nwr_cp_tmp"; nwr_die "could not copy $1"; }
+    if ! cmp -s "$1" "$nwr_cp_tmp"; then
+        rm -f "$nwr_cp_tmp"
+        nwr_die "the copy of $1 did not match its source"
+    fi
+    sync
+    if ! mv -f "$nwr_cp_tmp" "$2"; then
+        rm -f "$nwr_cp_tmp"
+        nwr_die "could not replace $2"
+    fi
+}
+
+# nwr_write_file DST [MODE] — takes the content on standard input, writes a
+# sibling temporary, syncs it and renames it over the destination.
+nwr_write_file() {
+    nwr_wf_dst=$1
+    nwr_wf_mode=${2:-644}
+    mkdir -p "$(dirname "$nwr_wf_dst")"
+    nwr_wf_tmp="$nwr_wf_dst.nwr-new"
+    rm -f "$nwr_wf_tmp"
+    if cat > "$nwr_wf_tmp"; then
+        chmod "$nwr_wf_mode" "$nwr_wf_tmp" 2>/dev/null || true
+        sync
+        if mv -f "$nwr_wf_tmp" "$nwr_wf_dst"; then
+            return 0
+        fi
+    fi
+    rm -f "$nwr_wf_tmp"
+    nwr_die "could not write $nwr_wf_dst"
 }
 
 # nwr_rm_dir DIR — removes the directory and what is in it

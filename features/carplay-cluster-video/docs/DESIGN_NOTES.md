@@ -323,8 +323,8 @@ protocol requirements of a second display:
 
 - Second-display contract: stream type 111, 800x480, 196x118 mm, 30 FPS,
   UUID `b7e6c5a0-2222-4000-8000-000000000002`, `/info` + `/setup` interception,
-  and the `enabledFeatures`/`extendedFeatures` strings `altScreen` and
-  `viewAreas`.
+  and the `extendedFeatures` strings `altScreen`/`viewAreas` in `/info`
+  plus `enabledFeatures` in the control `/setup` response.
 - The phone treats the second display as a real display and renders the
   navigation map there rather than mirroring the main screen.
 - A second display does not require owning the MFi pairing session: the
@@ -388,7 +388,7 @@ What this settled:
   `streamConnectionID`/`uuid` and strip it from the `/setup` request before
   stock sees it; add our `dataPort` answer and the accepted features to the
   `/setup` response.
-- `tests/protocol_test.c` - 357 host checks covering the crypto RFC
+- `tests/protocol_test.c` - 371 host checks covering the crypto RFC
   vectors, key derivation, SPS parsing, AVCC/Annex-B conversion, AES and
   ChaCha screen stream reassembly/decryption and tamper failure, bplist
   round-tripping and the `/info`/`/setup` edits.
@@ -412,7 +412,9 @@ What this settled:
   `/setup` requests have stream 111 stripped while their connection ID and
   UUID are remembered; `/setup` replies get our stream-111 dataPort and
   `enabledFeatures`, or are replaced with a synthetic 200 reply if stock
-  answered the stripped request with an error. Non-RTSP connections are
+  answered the stripped request with an error.  `/info` gets `displayPanels`
+  with `uid` and `initialVideoStreams`, and `extendedFeatures` gets
+  `altScreen`/`viewAreas`. Non-RTSP connections are
   forwarded byte for byte.
 - `src/session/stream_server.{h,c}` - the stream-111 listener bound on the
   same local address as the stock RTSP connection. On connection it waits
@@ -440,7 +442,7 @@ What this settled:
   `cluster-nav-mirror` is also chosen, the navapp drop-in puts both
   libraries in one `LD_PRELOAD` and leaves the observer's own drop-in
   intact. Uninstall removes everything; `install/tests/apply_test.sh`
-  covers the combination (153 checks).
+  covers the combination (154 checks).
 
 ### Still unconfirmed, hardware-only or first-boot checks
 
@@ -463,3 +465,49 @@ What this settled:
 
 See `install/README.md` for the car check list and what to log
 (`NWR_CARPLAY_CLUSTER_DEBUG=1`).
+
+
+## Additional protocol and reliability notes
+
+The Wave 2 receiver is an older CarPlay implementation: its
+`libNmeCarPlay.so` has no `altScreen`, `displayPanels`, `extendedFeatures`,
+`DataStream-Salt`, `viewAreas` or ChaCha strings.  The second-display work
+therefore uses the modern field shapes where the phone needs them and keeps
+the proxy in charge of stream 111:
+
+- **Modern display advertisement.** `/info` adds `displayPanels` as well as
+  `displays`, with `uid` (same string as `uuid`) and a non-empty
+  `initialVideoStreams` array (`originXPixels`, `originYPixels`, `uuid`,
+  `zIndex`) on both the real main display and the cluster.  The main display's
+  real uuid is reused; if it is missing or equals the cluster uuid the response
+  is left untouched instead of inventing an identity that would route the
+  main 110 stream to a receiver that is not waiting for it.  The cluster node
+  carries `name`, `properties` with `showsInstruments`, `cornerMasks`,
+  `nightMode`, `limitedUI`, `limitedUIElements` and the Maps URL
+  `maps:/car/instrumentcluster/map`.
+- **Feature negotiation split.** `/info` carries `altScreen` and `viewAreas` in
+  `extendedFeatures`; the control `/setup` response carries them in
+  `enabledFeatures`, the key the iPhone reads to enable the alternate screen.
+  `enabledFeatures` is not invented in `/info`.
+- **SETUP response port rewrite.** If a receiver ever answers stream 111
+  itself, the proxy rewrites that entry's `dataPort` and connection id to our
+  listener instead of leaving the stock port.
+- **VPU wait bound.** Both blocking `vpu_WaitForInt()` loops give up after
+  2 s and fail the decode; the daemon closes the stream and recreates the
+  decoder instead of freezing forever.  The service runs at `Nice=5` with a
+  10 s stop timeout.
+
+Still open because the Wave 2 receiver only knows stream 110 in screen setup:
+
+- stream 111 stays extracted from the `/setup` request and is answered by the
+  proxy, so there is no stock session event connection for 111, no
+  `forceKeyFrame` request and no pairing-owned per-picture key;
+- ChaCha20-Poly1305 is implemented and unit-tested, but the firmware has no
+  `DataStream-Salt`/pairing object and only the 16-byte AES session key is
+  captured, so AES-CTR remains the active path;
+- BWB-off and `vpu_SWReset` need a hardware bench (the BWB register mask is
+  unproven and the reset symbol is not in the vendored headers);
+- a bounded picture window, catch-up and keyframe requests need a per-frame
+  acknowledgement channel between decoder and stream server;
+- the cluster output stays the `eglSwapBuffers` overlay in navapp rather than a
+  separate framebuffer process with its own display/window-manager layout.
