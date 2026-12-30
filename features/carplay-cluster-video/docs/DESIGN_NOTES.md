@@ -442,7 +442,7 @@ What this settled:
   `cluster-nav-mirror` is also chosen, the navapp drop-in puts both
   libraries in one `LD_PRELOAD` and leaves the observer's own drop-in
   intact. Uninstall removes everything; `install/tests/apply_test.sh`
-  covers the combination (154 checks).
+  covers the combination (189 checks).
 
 ### Still unconfirmed, hardware-only or first-boot checks
 

@@ -512,12 +512,44 @@ sets that in the drop-in, because the feature cannot do anything at all without
 it. It compiles for the target but **has never been run on hardware** either,
 and may not work — see `install/README.md`, "Trying it on a car".
 
+## Building `carplay-wireless`'s hooks
+
+The option hook is plain C with `dlsym`; the iAP2 hook is C++17 with only
+`libdl`/`libpthread`:
+
+```sh
+zig cc -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=gnu11 -O2 -marm \
+  -fPIC -shared -Ifeatures/carplay-wireless/src/dipo \
+  features/carplay-wireless/src/dipo/nwr_carplay_wireless_dipo.c \
+  -ldl -o nwr_carplay_wireless_dipo.so
+
+zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -O2 -fPIC \
+  -shared -s -Ifeatures/carplay-wireless/src/cpw \
+  features/carplay-wireless/src/cpw/nwr_carplay_wireless_cpw.cpp \
+  features/carplay-wireless/src/cpw/iap2_wireless.cpp \
+  -ldl -lpthread -o nwr_carplay_wireless_cpw.so
+```
+
+Host tests:
+
+```sh
+cc -std=c11 -Wall -Wextra -O2 \
+  features/carplay-wireless/tests/cinemo_policy_test.c \
+  -o /tmp/nwr_carplay_wireless_policy_test && /tmp/nwr_carplay_wireless_policy_test
+c++ -std=c++17 -Wall -Wextra -O2 \
+  features/carplay-wireless/src/cpw/iap2_wireless.cpp \
+  features/carplay-wireless/tests/iap2_wireless_test.cpp \
+  -o /tmp/nwr_iap2_wireless_test && /tmp/nwr_iap2_wireless_test
+sh features/carplay-wireless/tests/watcher_test.sh
+```
+
 ## Feature versions
 
 Every feature carries its own `VERSION` file in its directory — the core
 (`features/nacwavereborn-core/VERSION`), the status bar, the music feature, the
-Start-Stop watcher, the Comfort warm-up watcher and the cluster navigation
-observer. The installer copies the one belonging to each feature it installs,
+Start-Stop watcher, the Comfort warm-up watcher, the cluster navigation
+observer, the CarPlay cluster video pipeline and wireless CarPlay. The installer
+copies the one belonging to each feature it installs,
 with the feature's display name, into `/opt/nac_wave/config/versions`; the core
 page's versions view reads that file. Nothing else has to know the numbers, so a
 feature can be versioned on its own without touching the core: bump its

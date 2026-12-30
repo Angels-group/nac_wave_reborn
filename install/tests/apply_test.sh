@@ -137,6 +137,7 @@ printf '7.8.9\n' > "$payload/versions/startstop-disable"
 printf '3.3.3\n' > "$payload/versions/comfort-warmup"
 printf '2.2.2\n' > "$payload/versions/cluster-nav-mirror"
 printf '0.2.0-test\n' > "$payload/versions/carplay-cluster-video"
+printf '0.1.0-beta\n' > "$payload/versions/carplay-wireless"
 printf '// NwrState fixture\n' > "$payload/qml/NwrState.qml"
 printf '// CarPlayStatusBar fixture\n' > "$payload/qml/CarPlayStatusBar.qml"
 printf '// TemperatureControl fixture\n' > "$payload/qml/TemperatureControl.qml"
@@ -158,6 +159,11 @@ printf 'iap2 session tap fixture\n' > "$payload/nwr_iap2_tap.so"
 printf 'carplay video hook fixture\n' > "$payload/carplay_cluster_hook.so"
 printf 'cluster output fixture\n' > "$payload/cluster_output.so"
 printf 'carplay video decoder fixture\n' > "$payload/service/nwr_carplay_cluster_decoder"
+printf 'wireless CarPlay iAP2 hook fixture\n' > "$payload/nwr_carplay_wireless_cpw.so"
+printf 'wireless CarPlay Cinemo hook fixture\n' > "$payload/nwr_carplay_wireless_dipo.so"
+printf '#!/bin/sh\nexit 0\n' > "$payload/carplay-wireless-run.sh"
+printf '%s\n' '[Unit]' 'Description=NacWave Reborn test wireless CarPlay watcher' \
+    > "$payload/service/nwr-carplay-wireless.service"
 printf '<SFW/>\n' > "$payload/service/NacWaveRebornService.xml"
 printf '%s\n' '[Unit]' 'Description=NacWave Reborn test watcher' \
     > "$payload/service/nwr-startstop.service"
@@ -501,6 +507,85 @@ check "$(printf '%s\n' "$status" | grep -qx 'core service: installed' && echo 0 
     "--status after uninstall no longer reports the core binary installed"
 check "$(printf '%s\n' "$status" | grep -qx 'installed features: none' && echo 1 || echo 0)" \
     "--status after uninstall reports no installed features"
+
+# --- 6. wireless CarPlay alone: fallback preload drop-ins -----------------
+
+run_apply --features "carplay-wireless"
+expect_file "$base/lib/nwr_carplay_wireless_cpw.so" "the wireless CarPlay iAP2 hook is installed"
+expect_file "$base/lib/nwr_carplay_wireless_dipo.so" "the wireless CarPlay Cinemo hook is installed"
+check "$( [ -x "$base/lib/carplay-wireless-run.sh" ] && echo 1 || echo 0 )" \
+    "the wireless CarPlay watcher script is installed executable"
+expect_file "$units/nwr-carplay-wireless.service" "the wireless CarPlay unit is written"
+if [ -L "$wants/nwr-carplay-wireless.service" ]; then check 1 "the wireless CarPlay unit is linked"; else check 0 "the wireless CarPlay unit is linked"; fi
+expect_line "$base/config/features" "carplay-wireless" "wireless CarPlay is in the installed features list"
+expect_line "$base/config/versions" "$(printf 'carplay-wireless\tCarPlay wireless\t0.1.0-beta')" \
+    "the versions file lists wireless CarPlay"
+expect_file "$root/etc/systemd/system/mms.service.d/10-nwr-carplay-wireless-mms.conf" \
+    "the mms fallback preload drop-in is written"
+expect_contains "$root/etc/systemd/system/mms.service.d/10-nwr-carplay-wireless-mms.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_wireless_cpw.so" \
+    "the mms fallback loads the wireless iAP2 hook"
+expect_file "$root/etc/systemd/system/oip-pi-dipo.service.d/10-nwr-carplay-wireless-dipo.conf" \
+    "the dipo fallback preload drop-in is written"
+expect_contains "$root/etc/systemd/system/oip-pi-dipo.service.d/10-nwr-carplay-wireless-dipo.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_wireless_dipo.so" \
+    "the dipo fallback loads the Cinemo option hook"
+expect_file "$root/etc/systemd/system/ovip-core-sadp-mdw.service.d/10-nwr-carplay-wireless.conf" \
+    "the SmartApps preload drop-in is written"
+expect_contains "$root/etc/systemd/system/ovip-core-sadp-mdw.service.d/10-nwr-carplay-wireless.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_wireless_cpw.so" \
+    "the SmartApps drop-in loads the wireless iAP2 hook"
+expect_contains "$NWR_TEST_SYSTEMCTL_LOG" "restart nwr-carplay-wireless.service" \
+    "the wireless CarPlay watcher is started"
+check "$( [ -f "$base/config/carplay-wireless.conf" ] && echo 1 || echo 0 )" \
+    "the wireless CarPlay default settings file is written"
+status=$(run_apply --status)
+check "$(printf '%s\n' "$status" | grep -qx 'wireless carplay: installed' && echo 1 || echo 0)" \
+    "--status reports wireless CarPlay installed"
+check "$(printf '%s\n' "$status" | grep -qx 'wireless carplay: hooks configured' && echo 1 || echo 0)" \
+    "--status reports wireless CarPlay hooks configured"
+
+# --- 7. wireless CarPlay combined with both preload users ----------------
+
+run_apply --features "cluster-nav-mirror carplay-cluster-video carplay-wireless"
+expect_contains "$units/mms.service.d/10-nwr-iap2-tap.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/nwr_iap2_tap.so:/opt/nac_wave/lib/nwr_carplay_wireless_cpw.so" \
+    "the session tap drop-in includes the wireless iAP2 hook"
+expect_absent "$units/mms.service.d/10-nwr-carplay-wireless-mms.conf" \
+    "the mms fallback drop-in is removed when the session tap owns that drop-in"
+expect_contains "$units/oip-pi-dipo.service.d/10-nwr-carplay-cluster-video.conf" \
+    "LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_cluster_hook.so:/opt/nac_wave/lib/nwr_carplay_wireless_dipo.so" \
+    "the CarPlay cluster drop-in includes the wireless Cinemo hook"
+expect_absent "$units/oip-pi-dipo.service.d/10-nwr-carplay-wireless-dipo.conf" \
+    "the dipo fallback drop-in is removed when the cluster video feature owns that drop-in"
+
+# --- 8. back to wireless alone, then uninstall ----------------------------
+
+run_apply --features "carplay-wireless"
+expect_absent "$units/mms.service.d/10-nwr-iap2-tap.conf" \
+    "removing the session tap removes its drop-in"
+expect_file "$units/mms.service.d/10-nwr-carplay-wireless-mms.conf" \
+    "the mms fallback drop-in returns when only wireless CarPlay remains"
+expect_absent "$units/oip-pi-dipo.service.d/10-nwr-carplay-cluster-video.conf" \
+    "removing the cluster video feature removes its drop-in"
+expect_file "$units/oip-pi-dipo.service.d/10-nwr-carplay-wireless-dipo.conf" \
+    "the dipo fallback drop-in returns when only wireless CarPlay remains"
+run_apply --uninstall
+expect_absent "$base/lib/nwr_carplay_wireless_cpw.so" "uninstall removes the wireless iAP2 hook"
+expect_absent "$base/lib/nwr_carplay_wireless_dipo.so" "uninstall removes the wireless Cinemo hook"
+expect_absent "$base/lib/carplay-wireless-run.sh" "uninstall removes the wireless watcher script"
+expect_absent "$units/nwr-carplay-wireless.service" "uninstall removes the wireless watcher unit"
+expect_absent "$wants/nwr-carplay-wireless.service" "uninstall removes the wireless watcher boot link"
+expect_absent "$root/etc/systemd/system/ovip-core-sadp-mdw.service.d/10-nwr-carplay-wireless.conf" \
+    "uninstall removes the SmartApps preload drop-in"
+expect_absent "$root/etc/systemd/system/mms.service.d/10-nwr-carplay-wireless-mms.conf" \
+    "uninstall removes the mms fallback drop-in"
+expect_absent "$root/etc/systemd/system/oip-pi-dipo.service.d/10-nwr-carplay-wireless-dipo.conf" \
+    "uninstall removes the dipo fallback drop-in"
+expect_absent "$base/config/carplay-wireless.conf" "uninstall removes the wireless CarPlay settings file"
+status=$(run_apply --status)
+check "$(printf '%s\n' "$status" | grep -qx 'wireless carplay: not installed' && echo 1 || echo 0)" \
+    "--status after uninstall reports no wireless CarPlay"
 
 echo "$checks checks, $failed failed"
 [ "$failed" = 0 ] || exit 1

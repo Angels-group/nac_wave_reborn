@@ -1,0 +1,14 @@
+[Unit]
+Description=NacWave Reborn wireless CarPlay hotspot watcher
+After=dbus.service wifi.service mms.service oip-pi-dipo.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'until test -r /opt/nac_wave/lib/carplay-wireless-run.sh; do usleep 100000; done; exec /bin/sh /opt/nac_wave/lib/carplay-wireless-run.sh'
+Restart=always
+RestartSec=5
+StandardOutput=null
+ExecStopPost=-/bin/rm -f /tmp/nwr_carplay_wireless.wifi /tmp/nwr_carplay_wireless_cp.ap
+
+[Install]
+WantedBy=basic.target

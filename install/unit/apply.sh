@@ -91,6 +91,10 @@ nwr_versions_write() {
             printf 'carplay-cluster-video\tCarPlay cluster video\t%s\n' \
                 "$(nwr_version_of carplay-cluster-video)"
         fi
+        if have_feature carplay-wireless; then
+            printf 'carplay-wireless\tCarPlay wireless\t%s\n' \
+                "$(nwr_version_of carplay-wireless)"
+        fi
     } | nwr_write_file "$file" 644
     nwr_say "versions: $file"
 }
@@ -350,7 +354,11 @@ nwr_iap2_tap_install() {
     fi
     dropin=$(nwr_iap2_tap_dropin)
     mkdir -p "$(dirname "$dropin")"
-    nwr_write_file "$dropin" 644 <<'EOF'
+    preload=/opt/nac_wave/lib/nwr_iap2_tap.so
+    if have_feature carplay-wireless && [ -f "$NWR_PAYLOAD/nwr_carplay_wireless_cpw.so" ]; then
+        preload=$preload:/opt/nac_wave/lib/nwr_carplay_wireless_cpw.so
+    fi
+    nwr_write_file "$dropin" 644 <<EOF
 # NacWave Reborn — the iAP2 session tap.
 #
 # The multimedia service starts the process that owns the accessory session,
@@ -372,7 +380,7 @@ nwr_iap2_tap_install() {
 # it back out, or drop the second Environment= line to go back to watching
 # only. The stock unit files and the unit's own drop-ins are never touched.
 [Service]
-Environment=LD_PRELOAD=/opt/nac_wave/lib/nwr_iap2_tap.so
+Environment=LD_PRELOAD=$preload
 Environment=CLUSTER_NAV_MIRROR_UPSTREAM=1
 EOF
     nwr_say "iAP2 session tap: $lib"
@@ -388,6 +396,9 @@ nwr_iap2_tap_remove() {
     # ovip-plugin-std.conf and restrict.conf and must keep them.
     rm -f "$(nwr_iap2_tap_dropin)"
     rm -f "$(nwr_iap2_tap_lib)"
+    if command -v nwr_carplay_wireless_mms_fallback_refresh >/dev/null 2>&1; then
+        nwr_carplay_wireless_mms_fallback_refresh
+    fi
     systemctl daemon-reload 2>/dev/null || true
     if [ "$had" = 1 ]; then
         nwr_say "iAP2 session tap removed"
@@ -501,7 +512,11 @@ nwr_carplay_video_install() {
 
     dipo=$(nwr_carplay_video_dipo_dropin)
     mkdir -p "$(dirname "$dipo")"
-    nwr_write_file "$dipo" 644 <<'DROPEOF'
+    dipo_preload=/opt/nac_wave/lib/nwr_carplay_cluster_hook.so
+    if have_feature carplay-wireless && [ -f "$NWR_PAYLOAD/nwr_carplay_wireless_dipo.so" ]; then
+        dipo_preload=$dipo_preload:/opt/nac_wave/lib/nwr_carplay_wireless_dipo.so
+    fi
+    nwr_write_file "$dipo" 644 <<DROPEOF
 # NacWave Reborn - CarPlay cluster video session hook.
 #
 # Loaded into the process that owns the CarPlay session. It advertises the
@@ -512,7 +527,7 @@ nwr_carplay_video_install() {
 # NOTHING HERE HAS BEEN TRIED ON A CAR. Remove this file and the library in
 # /opt/nac_wave/lib to return to the stock single-screen session.
 [Service]
-Environment=LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_cluster_hook.so
+Environment=LD_PRELOAD=$dipo_preload
 Environment=NWR_CARPLAY_CLUSTER_DEBUG=1
 DROPEOF
 
@@ -565,9 +580,145 @@ nwr_carplay_video_remove() {
           "$(nwr_carplay_video_decoder_bin)" "$(nwr_carplay_video_unit)" \
           "$(nwr_carplay_video_dipo_dropin)" "$(nwr_carplay_video_nav_dropin)"
     rm -f "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-carplay-cluster.service"
+    if command -v nwr_carplay_wireless_dipo_fallback_refresh >/dev/null 2>&1; then
+        nwr_carplay_wireless_dipo_fallback_refresh
+    fi
     systemctl daemon-reload 2>/dev/null || true
     if [ "$had" = 1 ]; then
         nwr_say "CarPlay cluster video removed"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# CarPlay wireless (hotspot watcher + Cinemo option hook + Bluetooth iAP2 hook)
+#
+# Three pieces installed together when the feature is chosen:
+#   - nwr_carplay_wireless_dipo.so loaded into oip-pi-dipo.service: enables the
+#     Cinemo AirPlay server and adds unifi1 to the Bonjour interface filter
+#   - nwr_carplay_wireless_cpw.so loaded into the multimedia/SmartApps processes:
+#     the Bluetooth ipod-player child answers the iPhone's 0x5702 request
+#   - carplay-wireless-run.sh and nwr-carplay-wireless.service: keep the
+#     hotspot credentials and firewall rules in step
+#
+# Nothing here has been tried on a car.  The hotspot must be switched on from
+# the NAC menu; the phone connects to it and starts the CarPlay handover over
+# its Bluetooth iAP2 link.  See features/carplay-wireless/README.md.
+# ---------------------------------------------------------------------------
+
+nwr_carplay_wireless_cpw_lib() { echo "$NWR_LIB_DIR/nwr_carplay_wireless_cpw.so"; }
+nwr_carplay_wireless_dipo_lib() { echo "$NWR_LIB_DIR/nwr_carplay_wireless_dipo.so"; }
+nwr_carplay_wireless_script() { echo "$NWR_LIB_DIR/carplay-wireless-run.sh"; }
+nwr_carplay_wireless_unit() { echo "$NWR_ROOT/etc/systemd/system/nwr-carplay-wireless.service"; }
+nwr_carplay_wireless_mms_fallback_dropin() {
+    echo "$NWR_ROOT/etc/systemd/system/mms.service.d/10-nwr-carplay-wireless-mms.conf"
+}
+nwr_carplay_wireless_sadp_dropin() {
+    echo "$NWR_ROOT/etc/systemd/system/ovip-core-sadp-mdw.service.d/10-nwr-carplay-wireless.conf"
+}
+nwr_carplay_wireless_dipo_fallback_dropin() {
+    echo "$NWR_ROOT/etc/systemd/system/oip-pi-dipo.service.d/10-nwr-carplay-wireless-dipo.conf"
+}
+nwr_carplay_wireless_config() { echo "$NWR_CONFIG_DIR/carplay-wireless.conf"; }
+
+nwr_carplay_wireless_mms_fallback_refresh() {
+    fallback=$(nwr_carplay_wireless_mms_fallback_dropin)
+    if have_feature carplay-wireless && [ -f "$(nwr_carplay_wireless_cpw_lib)" ] && \
+       [ ! -f "$(nwr_iap2_tap_dropin)" ]; then
+        nwr_write_file "$fallback" 644 <<'EOF'
+# NacWave Reborn - wireless CarPlay Bluetooth iAP2 handover.
+[Service]
+Environment=LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_wireless_cpw.so
+EOF
+    else
+        rm -f "$fallback"
+    fi
+}
+
+nwr_carplay_wireless_dipo_fallback_refresh() {
+    fallback=$(nwr_carplay_wireless_dipo_fallback_dropin)
+    if have_feature carplay-wireless && [ -f "$(nwr_carplay_wireless_dipo_lib)" ] && \
+       [ ! -f "$(nwr_carplay_video_dipo_dropin)" ]; then
+        nwr_write_file "$fallback" 644 <<'EOF'
+# NacWave Reborn - wireless CarPlay Cinemo option hook.
+[Service]
+Environment=LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_wireless_dipo.so
+EOF
+    else
+        rm -f "$fallback"
+    fi
+}
+
+nwr_carplay_wireless_cp_install() {
+    cpw_src=$NWR_PAYLOAD/nwr_carplay_wireless_cpw.so
+    dipo_src=$NWR_PAYLOAD/nwr_carplay_wireless_dipo.so
+    script_src=$NWR_PAYLOAD/carplay-wireless-run.sh
+    unit_src=$NWR_PAYLOAD/service/nwr-carplay-wireless.service
+    if [ ! -f "$cpw_src" ] || [ ! -f "$dipo_src" ] || [ ! -f "$script_src" ] || [ ! -f "$unit_src" ]; then
+        nwr_say "the wireless CarPlay pieces were not all built"
+        nwr_carplay_wireless_cp_remove
+        return 0
+    fi
+    nwr_copy "$cpw_src" "$(nwr_carplay_wireless_cpw_lib)"
+    nwr_copy "$dipo_src" "$(nwr_carplay_wireless_dipo_lib)"
+    nwr_copy "$script_src" "$(nwr_carplay_wireless_script)"
+    chmod 755 "$(nwr_carplay_wireless_script)"
+
+    unit=$(nwr_carplay_wireless_unit)
+    mkdir -p "$(dirname "$unit")" "$NWR_ROOT/etc/systemd/system/basic.target.wants"
+    nwr_copy "$unit_src" "$unit"
+    ln -sf ../nwr-carplay-wireless.service "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-carplay-wireless.service"
+
+    sadp=$(nwr_carplay_wireless_sadp_dropin)
+    mkdir -p "$(dirname "$sadp")"
+    nwr_write_file "$sadp" 644 <<'EOF'
+# NacWave Reborn - wireless CarPlay Bluetooth iAP2 handover for the
+# SmartApps middleware, which starts the Bluetooth ipod-player process.
+[Service]
+Environment=LD_PRELOAD=/opt/nac_wave/lib/nwr_carplay_wireless_cpw.so
+EOF
+
+    conf=$(nwr_carplay_wireless_config)
+    if [ ! -f "$conf" ]; then
+        printf 'STEP=5\nRESTART_CARPLAY=1\nBT_OFF=0\n' | nwr_write_file "$conf" 644
+    fi
+
+    nwr_carplay_wireless_mms_fallback_refresh
+    nwr_carplay_wireless_dipo_fallback_refresh
+
+    nwr_say "wireless CarPlay option hook: $(nwr_carplay_wireless_dipo_lib)"
+    nwr_say "wireless CarPlay iAP2 hook: $(nwr_carplay_wireless_cpw_lib)"
+    nwr_say "wireless CarPlay watcher: $(nwr_carplay_wireless_script)"
+    systemctl daemon-reload 2>/dev/null || true
+    if systemctl restart nwr-carplay-wireless.service 2>/dev/null; then
+        nwr_say "wireless CarPlay watcher started"
+    else
+        nwr_say "the wireless CarPlay watcher will start at the next boot"
+    fi
+    nwr_say "the hooks take effect when the CarPlay, multimedia and SmartApps services next start (a reboot)"
+}
+
+nwr_carplay_wireless_cp_remove() {
+    had=0
+    for f in "$(nwr_carplay_wireless_cpw_lib)" "$(nwr_carplay_wireless_dipo_lib)" \
+             "$(nwr_carplay_wireless_script)" "$(nwr_carplay_wireless_unit)" \
+             "$(nwr_carplay_wireless_mms_fallback_dropin)" "$(nwr_carplay_wireless_sadp_dropin)" \
+             "$(nwr_carplay_wireless_dipo_fallback_dropin)"; do
+        [ -f "$f" ] && had=1
+    done
+    systemctl stop nwr-carplay-wireless.service 2>/dev/null || true
+    systemctl disable nwr-carplay-wireless.service 2>/dev/null || true
+    if [ -z "$NWR_ROOT_DIR" ] && [ -f "$(nwr_carplay_wireless_script)" ]; then
+        sh "$(nwr_carplay_wireless_script)" --clean 2>/dev/null || true
+    fi
+    rm -f "$(nwr_carplay_wireless_cpw_lib)" "$(nwr_carplay_wireless_dipo_lib)" \
+          "$(nwr_carplay_wireless_script)" "$(nwr_carplay_wireless_unit)" \
+          "$(nwr_carplay_wireless_mms_fallback_dropin)" "$(nwr_carplay_wireless_sadp_dropin)" \
+          "$(nwr_carplay_wireless_dipo_fallback_dropin)" "$(nwr_carplay_wireless_config)"
+    rm -f "$NWR_ROOT/etc/systemd/system/basic.target.wants/nwr-carplay-wireless.service"
+    systemctl daemon-reload 2>/dev/null || true
+    if [ "$had" = 1 ]; then
+        nwr_say "wireless CarPlay removed"
     fi
     return 0
 }
@@ -682,6 +833,16 @@ nwr_status() {
     else
         echo "carplay cluster video decoder: not installed"
     fi
+    if [ -f "$(nwr_carplay_wireless_cpw_lib)" ] && [ -f "$(nwr_carplay_wireless_dipo_lib)" ]; then
+        echo "wireless carplay: installed"
+        if [ -f "$(nwr_carplay_wireless_sadp_dropin)" ]; then
+            echo "wireless carplay: hooks configured"
+        else
+            echo "wireless carplay: hooks not configured"
+        fi
+    else
+        echo "wireless carplay: not installed"
+    fi
     echo "files: $NWR_BASE"
     echo "backups: $NWR_BACKUP_DIR"
 }
@@ -703,6 +864,7 @@ if [ "$NWR_MODE" = uninstall ]; then
     nwr_warmup_remove
     nwr_cluster_nav_remove
     nwr_carplay_video_remove
+    nwr_carplay_wireless_cp_remove
     rm -f "$NWR_SESSION_DIR/statusbar" "$NWR_SESSION_DIR/startstop" \
           "$NWR_SESSION_DIR/warmup"
     rm -f "$NWR_CONFIG_DIR/features" "$NWR_CONFIG_DIR/statusbar" \
@@ -830,6 +992,16 @@ if have_feature carplay-cluster-video; then
 else
     nwr_say "feature: CarPlay cluster video was not chosen"
     nwr_carplay_video_remove
+fi
+
+# --- wireless CarPlay ------------------------------------------------------
+
+if have_feature carplay-wireless; then
+    nwr_say "feature: wireless CarPlay"
+    nwr_carplay_wireless_cp_install
+else
+    nwr_say "feature: wireless CarPlay was not chosen"
+    nwr_carplay_wireless_cp_remove
 fi
 
 # --- the CarPlay music feature ---------------------------------------------

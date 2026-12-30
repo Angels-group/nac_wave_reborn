@@ -236,6 +236,39 @@ What the installation turns on, and where:
 (`CLUSTER_NAV_MIRROR_APPLY_LANES=1` would drive the lane strip as well and is
 left out: two of its rows rest on one inferred step in the stock lane tables.)
 
+### CarPlay wireless
+
+`carplay-wireless` is switched on the same way, through preload drop-ins for
+`oip-pi-dipo.service`, `mms.service`/`ovip-core-sadp-mdw.service` and the
+watcher unit `nwr-carplay-wireless.service`. It has never run on a car.
+
+Check, in order:
+
+1. The NAC hotspot is switched on in the stock Wi-Fi menu and `unifi1` has an
+   IPv4 address (`ifconfig unifi1`).
+2. `/tmp/nwr_carplay_wireless.wifi` exists, is `0600`, and has four lines with
+   the hotspot settings. The watcher log `/tmp/nwr_carplay_wireless.log` says
+   where they came from, without printing them.
+3. `iptables -S INPUT` and `-S OUTPUT` show the four `unifi1` rules for
+   TCP/UDP ports 1024:65535.
+4. Enable `NWR_CARPLAY_WIRELESS_DIPO_DEBUG=1` on the dipo drop-in, restart
+   `oip-pi-dipo`, and check `journalctl -u oip-pi-dipo | grep nwr-carplay-wireless`:
+   the hook should say that the config object was wrapped and the two options
+   were overridden.
+5. Enable `NWR_CARPLAY_WIRELESS_CPW_DEBUG=1` on the mms/SmartApps drop-in, reconnect
+   Bluetooth, and check `journalctl -u mms` / `-u ovip-core-sadp-mdw` for
+   `nwr-carplay-wireless-cpw`: link up, identification extended for wireless CarPlay,
+   iPhone requested accessory Wi-Fi configuration, 0x5703 sent.
+6. Watch for a connection to TCP 7000 on `unifi1`; if it appears, CarPlay has
+   moved to Wi-Fi and the Bluetooth handover worked.
+
+If step 4 says the config object was not wrapped or the option vtable does
+not match, the Cinemo layout on this firmware differs; nothing on the unit is
+changed by the hook in that case. If step 5 never sees `0x5702`, the Bluetooth
+`ipod-player` path or the phone's acceptance of the extended identification
+needs investigating. The feature README and design notes list the remaining
+open questions.
+
 ### If it does not work
 
 Both libraries say what they see, so a car tells you which step failed instead
@@ -311,6 +344,12 @@ c++ -std=c++17 -Wall -Wextra -O2 features/cluster-nav-mirror/src/iap2_route_guid
 c++ -std=c++17 -Wall -Wextra -O2 features/cluster-nav-mirror/src/iap2_link.cpp \
    features/cluster-nav-mirror/tests/iap2_link_test.cpp \
    -o /tmp/iap2_link_test && /tmp/iap2_link_test
+cc -std=c11 -Wall -Wextra -O2 features/carplay-wireless/tests/cinemo_policy_test.c \
+   -o /tmp/nwr_carplay_wireless_policy_test && /tmp/nwr_carplay_wireless_policy_test
+c++ -std=c++17 -Wall -Wextra -O2 features/carplay-wireless/src/cpw/iap2_wireless.cpp \
+   features/carplay-wireless/tests/iap2_wireless_test.cpp \
+   -o /tmp/nwr_iap2_wireless_test && /tmp/nwr_iap2_wireless_test
+sh features/carplay-wireless/tests/watcher_test.sh
 ```
 
 `patch_test.sh` builds a tree of its own (no unit, nothing from the unit), runs
@@ -323,7 +362,12 @@ match fails without touching the file, and that the emergency copy is kept.
 each feature, `--status`, and `--uninstall` (including the watcher units and
 binaries, the cluster observer's library and preload drop-in, the CarPlay
 cluster video hook/decoder/overlay files and both of its drop-ins, the
-configured defaults and the session state). The state test covers the core's state files,
+wireless CarPlay hooks, watcher unit, fallback drop-ins and their combinations
+with the session tap and the cluster video hook, the configured defaults and
+the session state). The wireless CarPlay tests cover the Cinemo option policy,
+the iAP2 identification rewrite, the 0x5703 message, the ACK-to-data packet
+conversion, the appending rule and the hotspot watcher with stub commands. The
+state test covers the core's state files,
 the Start-Stop logic test covers startup grace, pulses, feedback, bounded
 retries, backoff, unknown status and turning the setting off mid-pulse, the
 Comfort warm-up logic test covers the cold-start engagement, the recirculation

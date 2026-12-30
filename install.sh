@@ -34,7 +34,9 @@
 # Options:
 #   --host HOST        root@UNIT (or NWR_HOST); required unless NWR_HOST is set
 #   --features LIST    space separated, e.g. "carplay-status-bar startstop-disable"
-#   --all / --none     no menu: everything / nothing
+#   --all / --none     no menu: every stable feature / nothing (beta features
+#                      are not in --all; use --beta or --features to opt in)
+#   --beta             add the beta features to the chosen set
 #   --force            install even when the firmware is not recognised
 #   --yes              never ask: install what is missing, and go ahead
 #   --no-toolchain     never install anything on this computer
@@ -60,9 +62,12 @@ NWR_TOOLCHAIN=1
 NWR_BUILD=1
 NWR_REBOOT=0
 NWR_DRY=0
+NWR_BETA=0
 
 CORE=core
-KNOWN_FEATURES="carplay-status-bar startstop-disable comfort-warmup carplay-music-info cluster-nav-mirror carplay-cluster-video"
+KNOWN_FEATURES="carplay-status-bar startstop-disable comfort-warmup carplay-music-info cluster-nav-mirror carplay-cluster-video carplay-wireless"
+DEFAULT_FEATURES="carplay-status-bar startstop-disable comfort-warmup carplay-music-info cluster-nav-mirror carplay-cluster-video"
+BETA_FEATURES="carplay-wireless"
 
 say() { echo "[NWR] $*"; }
 die() { echo "[NWR] ERROR: $*" >&2; exit 1; }
@@ -77,8 +82,9 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --host) NWR_HOST=$2; shift 2 ;;
         --features) NWR_FEATURES=$2; NWR_FEATURES_SET=1; shift 2 ;;
-        --all) NWR_FEATURES=$KNOWN_FEATURES; NWR_FEATURES_SET=1; shift ;;
+        --all) NWR_FEATURES=$DEFAULT_FEATURES; NWR_FEATURES_SET=1; shift ;;
         --none) NWR_FEATURES=""; NWR_FEATURES_SET=1; shift ;;
+        --beta) NWR_BETA=1; shift ;;
         --force) NWR_FORCE=1; shift ;;
         --yes) NWR_ASSUME_YES=1; shift ;;
         --no-toolchain) NWR_TOOLCHAIN=0; shift ;;
@@ -92,6 +98,14 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ "$NWR_BETA" = 1 ]; then
+    for f in $BETA_FEATURES; do
+        case " $NWR_FEATURES " in
+            *" $f "*) ;;
+            *) NWR_FEATURES="$NWR_FEATURES $f" ;;
+        esac
+    done
+fi
 [ -n "$NWR_HOST" ] || [ "$NWR_DRY" = 1 ] || die "no unit: pass --host root@UNIT or set NWR_HOST"
 [ -f "$HERE/install/unit/apply.sh" ] || die "install/ payload missing next to install.sh"
 
@@ -200,13 +214,14 @@ feature_title() {
         carplay-music-info) echo "the track title/album/artist on the cluster  [library only: nothing calls it yet]" ;;
         cluster-nav-mirror) echo "the phone's turn-by-turn on the cluster  [two libraries, switched on; never tried on a unit]" ;;
         carplay-cluster-video) echo "the iPhone's CarPlay map picture on the cluster  [hook + decoder + overlay; never tried on a unit]" ;;
+        carplay-wireless) echo "CarPlay without a cable over the NAC's own Wi-Fi hotspot  [beta; off by default; never tried on a unit]" ;;
         *) echo "$1" ;;
     esac
 }
 
 menu() {
-    # every feature starts switched on, as asked for
-    chosen=$KNOWN_FEATURES
+    # stable features start switched on; beta features are listed but off
+    chosen=$DEFAULT_FEATURES
     if [ -t 0 ] && [ -t 1 ]; then
         say "the core is always installed: without it nothing else works."
         say "toggle with the number, Enter installs:"
@@ -246,7 +261,7 @@ banner "features"
 case "$NWR_MODE" in
     status|uninstall)
         say "$NWR_MODE: no menu"
-        NWR_FEATURES=$KNOWN_FEATURES
+        NWR_FEATURES=$DEFAULT_FEATURES
         ;;
     *)
         if [ "$NWR_FEATURES_SET" = 1 ]; then
@@ -305,6 +320,13 @@ need_music_info() {
 need_carplay_video() {
     for f in $NWR_FEATURES; do
         [ "$f" = carplay-cluster-video ] && return 0
+    done
+    return 1
+}
+
+need_carplay_wireless() {
+    for f in $NWR_FEATURES; do
+        [ "$f" = carplay-wireless ] && return 0
     done
     return 1
 }
@@ -523,6 +545,23 @@ else
             -o "$BUILD_DIR/cluster_output.so"
         say "built $BUILD_DIR/cluster_output.so"
     fi
+
+    if need_carplay_wireless; then
+        say "building the wireless CarPlay option hook ..."
+        zig cc $CFLAGS_TARGET -marm -fPIC -shared -O2 -s \
+            -I"$HERE/features/carplay-wireless/src/dipo" \
+            "$HERE/features/carplay-wireless/src/dipo/nwr_carplay_wireless_dipo.c" \
+            -ldl -o "$BUILD_DIR/nwr_carplay_wireless_dipo.so"
+        say "built $BUILD_DIR/nwr_carplay_wireless_dipo.so"
+
+        say "building the wireless CarPlay iAP2 hook ..."
+        zig c++ -target arm-linux-gnueabi.2.11 -mcpu=cortex_a9 -std=c++17 -fPIC -shared -O2 -s \
+            -I"$HERE/features/carplay-wireless/src/cpw" \
+            "$HERE/features/carplay-wireless/src/cpw/nwr_carplay_wireless_cpw.cpp" \
+            "$HERE/features/carplay-wireless/src/cpw/iap2_wireless.cpp" \
+            -ldl -lpthread -o "$BUILD_DIR/nwr_carplay_wireless_cpw.so"
+        say "built $BUILD_DIR/nwr_carplay_wireless_cpw.so"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -551,6 +590,7 @@ pack() {
     cp "$HERE"/features/comfort-warmup/VERSION "$STAGE/versions/comfort-warmup"
     cp "$HERE"/features/cluster-nav-mirror/VERSION "$STAGE/versions/cluster-nav-mirror"
     cp "$HERE"/features/carplay-cluster-video/VERSION "$STAGE/versions/carplay-cluster-video"
+    cp "$HERE"/features/carplay-wireless/VERSION "$STAGE/versions/carplay-wireless"
     cp "$HERE"/features/carplay-status-bar/install/statusbar.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/page-overlay.block.qml "$STAGE/blocks/"
     cp "$HERE"/features/nacwavereborn-core/install/entry.block.qml "$STAGE/blocks/"
@@ -558,6 +598,8 @@ pack() {
     cp "$HERE"/features/startstop-disable/install/nwr-startstop.service "$STAGE/service/"
     cp "$HERE"/features/comfort-warmup/install/nwr-warmup.service "$STAGE/service/"
     cp "$HERE"/features/carplay-cluster-video/install/nwr-carplay-cluster.service "$STAGE/service/"
+    cp "$HERE"/features/carplay-wireless/install/nwr-carplay-wireless.service "$STAGE/service/"
+    cp "$HERE"/features/carplay-wireless/install/carplay-wireless-run.sh "$STAGE/carplay-wireless-run.sh"
 
     if [ -f "$BUILD_DIR/nwr_core_service" ]; then
         cp "$BUILD_DIR/nwr_core_service" "$STAGE/service/"
@@ -585,6 +627,12 @@ pack() {
     fi
     if need_carplay_video && [ -f "$BUILD_DIR/cluster_output.so" ]; then
         cp "$BUILD_DIR/cluster_output.so" "$STAGE/cluster_output.so"
+    fi
+    if need_carplay_wireless && [ -f "$BUILD_DIR/nwr_carplay_wireless_dipo.so" ]; then
+        cp "$BUILD_DIR/nwr_carplay_wireless_dipo.so" "$STAGE/nwr_carplay_wireless_dipo.so"
+    fi
+    if need_carplay_wireless && [ -f "$BUILD_DIR/nwr_carplay_wireless_cpw.so" ]; then
+        cp "$BUILD_DIR/nwr_carplay_wireless_cpw.so" "$STAGE/nwr_carplay_wireless_cpw.so"
     fi
 
     (cd "$STAGE" && tar -cf - .) | gzip -9 > "$BUILD_DIR/payload.tar.gz"
